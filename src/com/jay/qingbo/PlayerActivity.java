@@ -762,7 +762,9 @@ public class PlayerActivity extends Activity {
                 }).start();
                 return;
             }
-            tvTip.setText(why + "\n这个频道的备用源都试过了\n点右上角外部播放试试");
+            // 所有备用地址都试过了：记一笔，台列表里会给这个台盖「播不了」，24 小时后自动过期重试
+            Live.markBad(this, titleIn);
+            tvTip.setText(why + "\n这个频道的备用源都试过了，列表里已给它标上「播不了」\n点右上角外部播放试试");
             return;
         }
         tvTip.setText(why + "，自动换备用源…");
@@ -1126,6 +1128,10 @@ public class PlayerActivity extends Activity {
 
             @Override public void onIsPlayingChanged(boolean playing) {
                 playBtn.setImageResource(playing ? R.drawable.ic_pause : R.drawable.ic_play);
+                // 之前被标过「播不了」的台这会儿播出来了，把标记撤掉
+                if (playing && liveIn && !titleIn.isEmpty() && Live.isBad(PlayerActivity.this, titleIn)) {
+                    Live.clearBad(PlayerActivity.this, titleIn);
+                }
             }
 
             @Override public void onVideoSizeChanged(VideoSize vs) {

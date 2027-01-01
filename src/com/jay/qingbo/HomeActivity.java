@@ -58,6 +58,14 @@ public class HomeActivity extends Activity {
     private final ExecutorService imgPool = Executors.newFixedThreadPool(3);
     /** B 站取地址在飞，防连点重复开页。 */
     private boolean biliPicking;
+    /** 直播页的重绘入口（分组切换/探测出结果后局部刷新用）。 */
+    private Runnable livePaint;
+    /** 本次进程已经探过的台名，探过就不再重复探，避免来回切分组时反复扫地址。 */
+    private final java.util.Set<String> livePinged = new java.util.HashSet<String>();
+    /** 可用性探测在飞。 */
+    private boolean livePingBusy;
+    /** 本次进程最多探多少个台，防止几百条地址把流量和时间都吃光。 */
+    private int livePingBudget = 60;
     private final Map<String, List<Site.Item>> cache = new HashMap<String, List<Site.Item>>();
     private final Map<String, List<Site.Rank>> rankCache = new HashMap<String, List<Site.Rank>>();
 
@@ -688,8 +696,11 @@ public class HomeActivity extends Activity {
                 cp.leftMargin = Ui.dp(this, 8);
                 row.addView(blank, cp);
             }
+            // 画完顺手验一下最前面那几个没验过的台：地址死了就把格子标灰，不用等用户点到才发现
+            probeTop(list, 6);
         };
 
+        livePaint = paint[0];
         paint[0].run();
         Live.loadIfNeeded(this, new Runnable() {
             @Override
@@ -821,6 +832,62 @@ public class HomeActivity extends Activity {
         grid.addView(t, new LinearLayout.LayoutParams(-1, -2));
     }
 
+    /** 直播页局部重绘（探测出结果后刷新格子）。 */
+    private void redrawLive() {
+        Runnable r = livePaint;
+        if (r != null) r.run();
+    }
+
+    /**
+     * 首屏轻探测：从当前分组里挑几个还没验过的台，先探它的主地址；
+     * 主地址不通再把该频道的备用地址挨个试，全都不通才标「播不了」——不会误杀只是主源挂了的台。
+     * 每次只探一小批、全程有总量预算，避免几百条地址一起扫把手机流量和时间吃光。
+     */
+    private void probeTop(final List<Live.Ch> list, final int limit) {
+        if (livePingBusy || livePingBudget <= 0 || list == null || list.isEmpty()) return;
+        final List<Live.Ch> todo = new ArrayList<Live.Ch>();
+        for (Live.Ch ch : list) {
+            if (todo.size() >= limit || todo.size() >= livePingBudget) break;
+            if (ch.bili()) continue;
+            if (ch.url == null || ch.url.isEmpty()) continue;
+            if (livePinged.contains(ch.name)) continue;
+            if (Live.isBad(this, ch.name)) {
+                livePinged.add(ch.name);
+                continue;
+            }
+            todo.add(ch);
+        }
+        if (todo.isEmpty()) return;
+        livePingBusy = true;
+        new Thread(() -> {
+            boolean changed = false;
+            for (Live.Ch ch : todo) {
+                livePinged.add(ch.name);
+                livePingBudget--;
+                if (Live.ping(ch.url) == 1) continue;
+                boolean alive = false;
+                List<String> alt = Live.altsOf(ch.name);
+                for (String u : alt) {
+                    if (u == null || u.equals(ch.url)) continue;
+                    if (livePingBudget <= 0) break;
+                    livePingBudget--;
+                    if (Live.ping(u) == 1) {
+                        alive = true;
+                        break;
+                    }
+                }
+                if (!alive) {
+                    Live.markBad(this, ch.name);
+                    changed = true;
+                }
+                if (livePingBudget <= 0) break;
+            }
+            final boolean dirty = changed;
+            livePingBusy = false;
+            if (dirty) ui.post(this::redrawLive);
+        }, "live-ping").start();
+    }
+
     /** 单个台：台标 + 名称，点一下进直播播放。 */
     private View liveCell(final Live.Ch ch) {
         LinearLayout cell = new LinearLayout(this);
@@ -837,6 +904,20 @@ public class HomeActivity extends Activity {
         iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
         iv.setVisibility(View.GONE);
         box.addView(iv, new FrameLayout.LayoutParams(-1, -1));
+        // 本机实测这个台所有备用地址都播不出来：盖一层暗罩 + 左下角「播不了」，别让用户白点
+        if (!ch.bili() && Live.isBad(this, ch.name)) {
+            View mask = new View(this);
+            mask.setBackground(Ui.round(this, 0x99000000, 9));
+            box.addView(mask, new FrameLayout.LayoutParams(-1, -1));
+            TextView off = Ui.label(this, "播不了", 9, 0xF2FFFFFF, true);
+            off.setPadding(Ui.dp(this, 5), Ui.dp(this, 1), Ui.dp(this, 5), Ui.dp(this, 1));
+            off.setBackground(Ui.round(this, 0xCCFF3B30, 6));
+            FrameLayout.LayoutParams op =
+                    new FrameLayout.LayoutParams(-2, -2, Gravity.START | Gravity.BOTTOM);
+            op.leftMargin = Ui.dp(this, 4);
+            op.bottomMargin = Ui.dp(this, 4);
+            box.addView(off, op);
+        }
         // B 站直播间：右上角挂在线人气
         if (ch.sub != null && !ch.sub.isEmpty()) {
             TextView tag = Ui.label(this, ch.sub, 9, 0xF2FFFFFF, false);

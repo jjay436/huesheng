@@ -1,6 +1,7 @@
 package com.jay.qingbo;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.util.Log;
 
 import java.io.BufferedReader;
@@ -107,6 +108,19 @@ public final class Live {
             Pattern.compile("^\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2}([ T]\\d{1,2}:\\d{2}(:\\d{2})?)?$");
     /** 元数据型 group-title：更新时间、公告、支持作者、加群之类，整条丢掉。 */
     private static final Pattern META_GROUP = Pattern.compile("更新|公告|作者|二维码|群|订阅");
+    /**
+     * 省市名：外置清单（guovin 之类的聚合源）里大量「江苏频道 / 上海频道 / 湖州公共」这类地方台，
+     * 名字里既没有「地方」也没有「城市」，以前全落进「其它」一桶；这里按省市名兜回「地方频道」。
+     * 卫视、港澳台、体育在前面已经判过了，所以不会把「北京卫视」「广东体育」抢过来。
+     */
+    private static final Pattern REGION = Pattern.compile(
+            "北京|上海|天津|重庆|河北|山西|辽宁|吉林|黑龙江|江苏|浙江|安徽|福建|江西|山东|河南|湖北|湖南"
+                    + "|广东|广西|海南|四川|贵州|云南|西藏|陕西|甘肃|青海|宁夏|新疆|内蒙古|延边|深圳|广州|珠海"
+                    + "|杭州|宁波|温州|南京|苏州|无锡|常州|徐州|南通|扬州|成都|绵阳|宜宾|武汉|宜昌|襄阳|长沙"
+                    + "|郑州|洛阳|济南|青岛|烟台|潍坊|临沂|大连|沈阳|鞍山|长春|哈尔滨|大庆|西安|宝鸡|咸阳"
+                    + "|合肥|芜湖|福州|厦门|泉州|南昌|赣州|南宁|桂林|柳州|昆明|大理|贵阳|遵义|兰州|太原"
+                    + "|石家庄|唐山|保定|呼和浩特|包头|银川|西宁|拉萨|乌鲁木齐|湖州|嘉兴|绍兴|金华|台州"
+                    + "|丽水|衢州|舟山|宿迁|淮安|盐城|连云港|泰州|镇江|荥经|西峰|龙游|遂昌|庆元|邢台|黄山");
 
     private static final Object LOCK = new Object();
     /** m3u 合并出来的电视台。 */
@@ -305,6 +319,131 @@ public final class Live {
         }
     }
 
+    // ---------------- 可用性 ----------------
+
+    /**
+     * 播不出来的台：某个频道在本机把全部备用地址都试过还是失败，就记一笔，列表里标「播不了」。
+     * 24 小时后自动过期重试（源站修好了还能自己恢复）；播成功一次就立刻清掉。
+     */
+    private static final String BAD_KEY = "liveBad";
+    private static final long BAD_TTL = 24L * 60L * 60L * 1000L;
+    private static final Map<String, Long> BAD = new LinkedHashMap<String, Long>();
+    private static volatile boolean badLoaded = false;
+
+    private static SharedPreferences sp(Context c) {
+        return c.getSharedPreferences("qingbo", Context.MODE_PRIVATE);
+    }
+
+    private static void loadBad(Context c) {
+        if (badLoaded || c == null) return;
+        badLoaded = true;
+        try {
+            String s = sp(c).getString(BAD_KEY, "");
+            if (s == null || s.isEmpty()) return;
+            for (String ln : s.split("\n")) {
+                int i = ln.lastIndexOf('\t');
+                if (i <= 0) continue;
+                try {
+                    BAD.put(ln.substring(0, i), Long.parseLong(ln.substring(i + 1)));
+                } catch (Throwable ignore) {
+                }
+            }
+        } catch (Throwable t) {
+            Log.w("qingbo", "liveBad load fail " + t);
+        }
+    }
+
+    private static void saveBad(Context c) {
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, Long> e : BAD.entrySet()) {
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(e.getKey()).append('\t').append(e.getValue());
+        }
+        try {
+            sp(c).edit().putString(BAD_KEY, sb.toString()).apply();
+        } catch (Throwable t) {
+            Log.w("qingbo", "liveBad save fail " + t);
+        }
+    }
+
+    public static boolean isBad(Context c, String name) {
+        if (name == null || name.isEmpty()) return false;
+        loadBad(c);
+        String k = normKey(name);
+        Long at = BAD.get(k);
+        if (at == null) return false;
+        if (System.currentTimeMillis() - at > BAD_TTL) {
+            BAD.remove(k);
+            saveBad(c);
+            return false;
+        }
+        return true;
+    }
+
+    public static void markBad(Context c, String name) {
+        if (c == null || name == null || name.isEmpty()) return;
+        loadBad(c);
+        BAD.put(normKey(name), System.currentTimeMillis());
+        saveBad(c);
+        Log.i("qingbo", "live bad mark " + name);
+    }
+
+    public static void clearBad(Context c, String name) {
+        if (c == null || name == null || name.isEmpty()) return;
+        loadBad(c);
+        if (BAD.remove(normKey(name)) != null) {
+            saveBad(c);
+            Log.i("qingbo", "live bad clear " + name);
+        }
+    }
+
+    /**
+     * 探一条流地址是否活着：先 HEAD（最省流量），有的流服务器不认 HEAD（405/501）就用 GET 只读开头一段。
+     * 返回 1 表示这条地址能取到内容。
+     */
+    public static int ping(String url) {
+        if (url == null || url.isEmpty()) return 0;
+        int head = pingReq(url, true);
+        if (head > 0) return 1;
+        if (head == -2) return 1;      // 2xx/3xx 但没内容（HEAD 正常返回）
+        return pingReq(url, false) > 0 ? 1 : 0;
+    }
+
+    /** 返回 1=有响应体、-2=响应正常但无 body、0=失败。 */
+    private static int pingReq(String url, boolean head) {
+        HttpURLConnection conn = null;
+        try {
+            URL u = new URL(url);
+            Proxy p = Net.proxyOrNull();
+            conn = p == null ? (HttpURLConnection) u.openConnection() : (HttpURLConnection) u.openConnection(p);
+            conn.setConnectTimeout(3500);
+            conn.setReadTimeout(3500);
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestMethod(head ? "HEAD" : "GET");
+            conn.setRequestProperty("User-Agent", Net.UA);
+            int code = conn.getResponseCode();
+            if (code / 100 == 2 || code / 100 == 3) {
+                if (head) return -2;
+                java.io.InputStream in = conn.getInputStream();
+                byte[] buf = new byte[64];
+                int n = in.read(buf);
+                in.close();
+                return n > 0 ? 1 : -2;
+            }
+            if (head && (code == 405 || code == 501 || code == 403)) return 0;   // 交给 GET 再试
+            return 0;
+        } catch (Throwable t) {
+            return 0;
+        } finally {
+            if (conn != null) {
+                try {
+                    conn.disconnect();
+                } catch (Throwable ignore) {
+                }
+            }
+        }
+    }
+
     // ---------------- 拉源 ----------------
 
     private static void refresh(Context c) {
@@ -405,6 +544,7 @@ public final class Live {
         if (n.contains("纪录") || n.contains("纪实") || n.contains("探索") || g.contains("纪录")) return "纪录";
         if (n.contains("少儿") || n.contains("卡通") || n.contains("动漫") || g.contains("少儿")) return "少儿";
         if (g.contains("地方") || g.contains("省内") || g.contains("城市")) return "地方频道";
+        if (REGION.matcher(n).find() || REGION.matcher(g).find()) return "地方频道";
         return "其它";
     }
 
