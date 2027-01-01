@@ -1,0 +1,72 @@
+# 汇声 · Huesheng
+
+一个原生 Android 影视聚合客户端：**无广告、无登录、无上游品牌与站点信息**。纯 Java 手写 View，不用 AndroidX，界面按国内主流视频 App 的信息架构重做。
+
+> 本仓库只发布**源码**，不提供安装包；也不包含任何上游站点地址、节点 IP 或签名材料。
+
+## 功能
+
+- 首页：品牌栏 + 搜索 + 9 个分类 tab（推荐 / Netflix / 短剧 / 电影 / 院线上新 / 剧集 / 韩剧 / 动漫 / 综艺纪录），tab 支持左右滑动切换
+- 推荐页专题行**动态获取**：进 App 时按官网当期专题重新归类，不写死专题号；失败回落缓存
+- 列表续加载：专题页真翻页（每页 48），短剧走「频道 + 搜索」多页链路，滑到底自动续
+- 播放页：ExoPlayer（HLS/Progressive）+ 边下边存缓存，字幕 cue 自绘
+  - 手势：左半屏上下=亮度、右半屏上下=音量、横滑=快进，单击显隐控制条、双击暂停
+  - 线路：「线路·XX」胶囊在选集条左侧，原地换线路不跳页；**长按胶囊=并行测速**，按可用性与耗时排序列出
+  - 故障自动切换：播放报错或取不到地址时，按线路顺序自动换下一条并原地续播，全试完才提示
+  - 全屏按真实宽高比排版（适应/铺满），不会拉伸画面
+- 封面：上游真海报 + 本地磁盘缓存，重启保留
+- 我的：观看历史、收藏（不含站点地址等上游信息）
+
+## 构建
+
+需要：JDK 17、Android SDK（`platforms/android-35` 与 build-tools：aapt2 / d8 / zipalign / apksigner）、Python 3（仅用于重打包）。
+
+```bash
+ANDROID_HOME=~/Android/Sdk \
+JAVA_HOME=~/jdk17 \
+QINGBO_KS=~/keys/release.jks QINGBO_KS_PASS='你的口令' QINGBO_KEY_ALIAS=release \
+bash build.sh
+```
+
+产物：`qingbo.apk`（`out/` 为中间文件，均不入库）。
+
+可选变量：
+
+| 变量 | 说明 |
+| --- | --- |
+| `ANDROID_HOME` / `ANDROID_SDK_ROOT` | SDK 根目录 |
+| `JAVA_HOME` | JDK 17 |
+| `QINGBO_BUILD_TOOLS` | build-tools 不在 `$ANDROID_HOME/build-tools` 时单独指定 |
+| `QINGBO_KS` / `QINGBO_KS_PASS` / `QINGBO_KEY_ALIAS` | 签名材料，**必须在本地提供，仓库里没有** |
+
+## 站点寻址
+
+上游主机名与节点地址不在源码里明文出现：`src/com/jay/qingbo/Cfg.java` 保存编码后的字节串，运行期在 `Cfg.s()` 里还原（逐字节 `(KEY + 偏移)` 异或后 Base64）。要换站点只改 `Cfg`，不要在别处写死地址。
+
+## 目录
+
+```
+AndroidManifest.xml   清单（包名 com.jay.qingbo，minSdk 21 / targetSdk 34）
+build.sh              构建脚本（工具链与签名全部走环境变量）
+src/com/jay/qingbo/   Java 源码
+  HomeActivity        首页（顶栏/分类 tab/专题行/续加载）
+  DetailActivity      详情页（线路胶囊 + 分集 + 收藏）
+  PlayerActivity      播放页（线路胶囊、测速、故障自动切换、手势、字幕）
+  Site                站点解析（列表/详情/专题索引/搜索翻页/地址解析）
+  Net                 极简 HTTP（节点直连 + SNI/Host 手写 + 多落点重试）
+  Cfg                 编码后的寻址常量
+  Cache / Covers / FrameCover / Poster / PlayCache / Prefs / Ui / SwipeBox / SplashActivity
+res/                  布局与 drawable（颜色统一走 Ui.*，不写死 hex）
+assets/seed/          首屏离线快照（抓不到站点时兜底）
+libs/                 ExoPlayer、Guava 等第三方二进制依赖
+```
+
+## 第三方组件
+
+- AndroidX Media3 / ExoPlayer（Apache-2.0）
+- Guava、failureaccess（Apache-2.0）
+- annotation.jar（Apache-2.0）
+
+## 说明
+
+本项目仅用于个人学习 Android 客户端实现（手写 View、ExoPlayer 播放链路、HLS 缓存、线路容灾）。仓库不含任何影视内容，也不提供片源；使用时请自行确认内容来源的合法性。
