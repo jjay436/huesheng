@@ -2,10 +2,14 @@ package com.jay.qingbo;
 
 import android.os.Handler;
 import android.os.Looper;
-import android.util.Log;
 
+import java.io.BufferedReader;
+import java.io.File;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.io.UnsupportedEncodingException;
+import java.io.FileOutputStream;
+import java.io.OutputStreamWriter;
 import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -158,7 +162,6 @@ public final class Site {
         if (playUrl != null && (playUrl.contains(".m3u8") || playUrl.contains(".mp4"))) return playUrl;
         String html = Net.get(playUrl, Net.BASE + "/");
         String r = matchSource(html);
-        Log.i("qingbo", "resolve " + playUrl + " html=" + (html == null ? -1 : html.length()) + " -> [" + r + "]");
         return r;
     }
 
@@ -594,6 +597,8 @@ public final class Site {
             Item it = new Item();
             it.id = m.group(1);
             it.title = name;
+            Matcher pm = Pattern.compile("data-original=\"(/vod1/[^\"]+)\"").matcher(m.group(2));
+            if (pm.find()) it.poster = pm.group(1);
             out.add(it);
             if (out.size() >= 120) break;
         }
@@ -602,6 +607,206 @@ public final class Site {
 
     public static String topicPath(String id) {
         return "/topic/detail/" + id + "-.html";
+    }
+
+    // ---------- 榜单海报：榜行只给影片 id，海报要单独取一次详情页 ----------
+
+    private static final Map<String, String> POSTER = new java.util.HashMap<>();
+    private static final java.util.Set<String> NO_POSTER = new java.util.HashSet<>();
+    private static boolean posterIdxLoaded = false;
+
+    private static File posterIdx() {
+        return new File(Cache.subdir("meta"), "posters.idx");
+    }
+
+    private static void loadPosterIdx() {
+        BufferedReader r = null;
+        try {
+            File f = posterIdx();
+            if (!f.exists()) return;
+            r = new BufferedReader(new InputStreamReader(new java.io.FileInputStream(f), "UTF-8"));
+            String line;
+            while ((line = r.readLine()) != null) {
+                int i = line.indexOf('|');
+                if (i <= 0 || i + 1 >= line.length()) continue;
+                POSTER.put(line.substring(0, i), line.substring(i + 1));
+            }
+        } catch (Throwable ignore) {
+        } finally {
+            try { if (r != null) r.close(); } catch (IOException ignore) { }
+        }
+    }
+
+    private static void appendPosterIdx(String id, String poster) {
+        OutputStreamWriter w = null;
+        try {
+            w = new OutputStreamWriter(new FileOutputStream(posterIdx(), true), "UTF-8");
+            w.write(id + "|" + poster + "\n");
+        } catch (Throwable ignore) {
+        } finally {
+            try { if (w != null) w.close(); } catch (IOException ignore) { }
+        }
+    }
+
+    /** 取某部影片的海报地址；取不到返回空串，并且记住不再重试。 */
+    public static String posterOf(String id) {
+        if (id == null || id.isEmpty()) return "";
+        synchronized (POSTER) {
+            String p = POSTER.get(id);
+            if (p != null) return p;
+            if (NO_POSTER.contains(id)) return "";
+            if (!posterIdxLoaded) {
+                posterIdxLoaded = true;
+                loadPosterIdx();
+                p = POSTER.get(id);
+                if (p != null) return p;
+            }
+        }
+        return info(id).poster;
+    }
+
+    // ---------- 影片元信息：首映日期 / 导演 / 主演（跟海报同一次详情页请求取回） ----------
+
+    public static final class Info {
+        public String poster = "", date = "", director = "", actors = "";
+        public boolean ok = false;
+    }
+
+    private static final Map<String, Info> INFO = new java.util.HashMap<>();
+    private static final java.util.Set<String> NO_INFO = new java.util.HashSet<>();
+    private static boolean infoIdxLoaded = false;
+
+    private static File infoIdx() {
+        return new File(Cache.subdir("meta"), "info.idx");
+    }
+
+    private static void loadInfoIdx() {
+        BufferedReader r = null;
+        try {
+            File f = infoIdx();
+            if (!f.exists()) return;
+            r = new BufferedReader(new InputStreamReader(new java.io.FileInputStream(f), "UTF-8"));
+            String line;
+            while ((line = r.readLine()) != null) {
+                String[] a = line.split("\\|", -1);
+                if (a.length < 5) continue;
+                Info in = new Info();
+                in.poster = a[1];
+                in.date = a[2];
+                in.director = cleanField(a[3]);
+                in.actors = cleanField(a[4]);
+                in.ok = true;
+                INFO.put(a[0], in);
+            }
+        } catch (Throwable ignore) {
+        } finally {
+            try { if (r != null) r.close(); } catch (IOException ignore) { }
+        }
+    }
+
+    /** 老版本缓存里可能残留被截断的 HTML 片段，含这些字符一律丢弃。 */
+    private static String cleanField(String s) {
+        if (s == null) return "";
+        if (s.indexOf('"') >= 0 || s.indexOf('=') >= 0 || s.indexOf('<') >= 0 || s.indexOf('>') >= 0) return "";
+        return s;
+    }
+
+    private static void appendInfoIdx(String id, Info in) {
+        OutputStreamWriter w = null;
+        try {
+            w = new OutputStreamWriter(new FileOutputStream(infoIdx(), true), "UTF-8");
+            w.write(id + "|" + in.poster + "|" + in.date + "|" + in.director + "|" + in.actors + "\n");
+        } catch (Throwable ignore) {
+        } finally {
+            try { if (w != null) w.close(); } catch (IOException ignore) { }
+        }
+    }
+
+    /** 首映日期 / 导演 / 主演；拿不到返回 ok=false，并记住不再重试。结果落盘，下次开机直接读。 */
+    public static Info info(String id) {
+        if (id == null || id.isEmpty()) return new Info();
+        synchronized (INFO) {
+            Info c = INFO.get(id);
+            if (c != null) return c;
+            if (NO_INFO.contains(id)) return new Info();
+            if (!infoIdxLoaded) {
+                infoIdxLoaded = true;
+                loadInfoIdx();
+                c = INFO.get(id);
+                if (c != null) return c;
+            }
+        }
+        Info in = null;
+        try {
+            in = parseInfo(fetch("/detail/" + id + ".html"));
+            in.ok = true;
+        } catch (Throwable ignore) {
+        }
+        synchronized (INFO) {
+            if (in == null) {
+                NO_INFO.add(id);
+                return new Info();
+            }
+            INFO.put(id, in);
+            if (!in.poster.isEmpty()) POSTER.put(id, in.poster);
+            appendInfoIdx(id, in);
+        }
+        return in;
+    }
+
+    private static Info parseInfo(String html) {
+        Info in = new Info();
+        Matcher pm = Pattern.compile("data-original=\"(/vod1/vod/(?:cover|upload)/[^\"]+)\"").matcher(html);
+        if (pm.find()) in.poster = pm.group(1);
+        int k = html.indexOf("首映");
+        if (k > 0) {
+            Matcher dm = Pattern.compile("(\\d{4}-\\d{2}-\\d{2})")
+                    .matcher(html.substring(k, Math.min(html.length(), k + 400)));
+            if (dm.find()) in.date = dm.group(1);
+        }
+        in.director = firstText(html, "导演:");
+        in.actors = fewNames(html, "演员:", 3);
+        return in;
+    }
+
+    /** 「导演:」这类字段后面的第一段纯文本。 */
+    private static String firstText(String html, String key) {
+        int i = html.indexOf(key);
+        if (i < 0) return "";
+        String seg = html.substring(i + key.length(), Math.min(html.length(), i + key.length() + 600));
+        String[] ls = seg.replaceAll("<[^>]+>", "\n").replace("&nbsp;", " ").split("\n");
+        for (String l : ls) {
+            String t = l.trim();
+            if (t.isEmpty() || t.equals(":") || t.equals("：") || t.equals("/")) continue;
+            if (t.length() > 40) return "";
+            if (t.indexOf('"') >= 0 || t.indexOf('=') >= 0 || t.indexOf('>') >= 0) return "";
+            return t;
+        }
+        return "";
+    }
+
+    /** 演员列表取前 n 个名字，用「、」串起来。 */
+    private static String fewNames(String html, String key, int n) {
+        int i = html.indexOf(key);
+        if (i < 0) return "";
+        String seg = html.substring(i + key.length(), Math.min(html.length(), i + key.length() + 2400));
+        int stop = seg.indexOf("首映");
+        if (stop < 0) stop = seg.indexOf("片长");
+        if (stop < 0) stop = seg.indexOf("备注");
+        if (stop > 0) seg = seg.substring(0, stop);
+        String[] parts = seg.replaceAll("<[^>]+>", "\n").split("[\n/]+");
+        StringBuilder sb = new StringBuilder();
+        int got = 0;
+        for (String p : parts) {
+            String t = p.trim();
+            if (t.isEmpty() || t.equals(":") || t.equals("：") || t.length() > 20) continue;
+            if (t.indexOf('"') >= 0 || t.indexOf('=') >= 0 || t.indexOf('<') >= 0
+                    || t.indexOf('>') >= 0) continue;
+            if (sb.length() > 0) sb.append("、");
+            sb.append(t);
+            if (++got >= n) break;
+        }
+        return sb.toString();
     }
 
     /** 榜单分组，比如「电影总榜」。 */

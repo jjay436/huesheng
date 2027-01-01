@@ -26,6 +26,13 @@ final class Cache {
         ctx = c.getApplicationContext();
     }
 
+    /** 给别的模块用的通用缓存子目录（如榜单海报索引）。 */
+    static File subdir(String name) {
+        File d = new File(ctx.getCacheDir(), name);
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
     private static File dir() {
         File d = new File(ctx.getCacheDir(), "lists");
         if (!d.exists()) d.mkdirs();

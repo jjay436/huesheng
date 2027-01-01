@@ -1099,7 +1099,14 @@ public class HomeActivity extends Activity {
 
         FrameLayout head = new FrameLayout(this);
         head.setBackground(gradientBox());
-        discCol.addView(head, new LinearLayout.LayoutParams(-1, Ui.dp(this, 132)));
+        discCol.addView(head, new LinearLayout.LayoutParams(-1, Ui.dp(this, 154)));
+
+        String[] en = {"NOW SHOWING", "NETFLIX", "COLLECTIONS", "RANKING"};
+        TextView word = Ui.label(this, en[discTab], 26, 0x1FFFFFFF, true);
+        FrameLayout.LayoutParams wlp = new FrameLayout.LayoutParams(-2, -2);
+        wlp.leftMargin = Ui.dp(this, 16);
+        wlp.topMargin = Ui.dp(this, 18);
+        head.addView(word, wlp);
 
         LinearLayout pills = new LinearLayout(this);
         pills.setOrientation(LinearLayout.HORIZONTAL);
@@ -1115,7 +1122,7 @@ public class HomeActivity extends Activity {
             TextView t = Ui.label(this, names[i], 15, idx == discTab ? Ui.TEXT : 0xFFD0D0D6, idx == discTab);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
             t.setGravity(Gravity.CENTER);
-            if (idx == discTab) t.setBackground(Ui.round(this, 0x33000000, 14));
+            if (idx == discTab) t.setBackground(Ui.round(this, 0x3DFFFFFF, 14));
             t.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
             t.setOnClickListener(v -> {
                 discTab = idx;
@@ -1130,89 +1137,430 @@ public class HomeActivity extends Activity {
         loading(body);
         if (discScroll != null) discScroll.post(() -> discScroll.scrollTo(0, 0));
 
-        if (discTab == 2) {                       // 专题
-            pool.execute(() -> {
-                List<Site.Item> tops;
-                try {
-                    tops = Site.topics();
-                } catch (Throwable t) {
-                    tops = new ArrayList<Site.Item>();
-                }
-                final List<Site.Item> ft = tops;
-                ui.post(() -> {
-                    if (page != 1 || discTab != 2) return;
-                    body.removeAllViews();
-                    body.addView(head("推荐专题", ft.size()));
-                    for (Site.Item it : ft) body.addView(topicRow(it));
-                });
-            });
+        if (discTab == 0) {                       // 上映表：按首映日期排月份
+            upcomingBoard(body);
             return;
         }
-        if (discTab == 3) {                       // 排行榜
-            pool.execute(() -> {
-                List<Site.Rank> rs;
-                try {
-                    rs = Site.ranks();
-                } catch (Throwable t) {
-                    rs = new ArrayList<Site.Rank>();
-                }
-                final List<Site.Rank> fr = rs;
-                ui.post(() -> {
-                    if (page != 1 || discTab != 3) return;
-                    body.removeAllViews();
-                    for (Site.Rank r : fr) {
-                        body.addView(groupTitle(r.title));
-                        for (int i = 0; i < r.rows.size(); i++) body.addView(rankRow(i + 1, r.rows.get(i)));
-                    }
-                });
-            });
+        if (discTab == 2) {                       // 专题：两列海报卡
+            topicBoard(body);
+            return;
+        }
+        if (discTab == 3) {                       // 排行榜：二级榜单 + 封面行
+            rankBoard(body);
             return;
         }
         final int wantTab = discTab;
-        final String path = discTab == 0 ? Site.DISCOVER_UPCOMING : Site.DISCOVER_NETFLIX;
-        final String name = discTab == 0 ? "上映表 · 2026 院线" : "Netflix";
-        mountFeed(body, discScroll, name, Site.chainDynamic(discTab == 0 ? "电影" : "Netflix"),
-                Site.deepPool(discTab == 0 ? "电影" : "Netflix"), 2,
+        mountFeed(body, discScroll, "Netflix", Site.chainDynamic("Netflix"),
+                Site.deepPool("Netflix"), 2,
                 () -> page == 1 && discTab == wantTab);
+    }
+
+    // ---------- 上映表：先取全量，再按首映月份分组（首映日期落盘，第二次进来秒开） ----------
+
+    private void upcomingBoard(final LinearLayout body) {
+        ui.post(() -> {
+            if (page != 1 || discTab != 0) return;
+            body.removeAllViews();
+            TextView p = Ui.label(this, "正在整理上映日期…", 13, Ui.SUB, false);
+            p.setPadding(Ui.dp(this, 14), Ui.dp(this, 42), Ui.dp(this, 14), 0);
+            body.addView(p);
+        });
+        pool.execute(() -> {
+            List<Site.Item> items;
+            try {
+                items = Site.list(Site.DISCOVER_UPCOMING);
+            } catch (Throwable t) {
+                items = new ArrayList<Site.Item>();
+            }
+            final List<Site.Item> fits = items;
+            if (fits.isEmpty()) {
+                ui.post(() -> {
+                    if (page != 1 || discTab != 0) return;
+                    body.removeAllViews();
+                    loading(body);
+                });
+                return;
+            }
+            final Map<String, String> dates = new HashMap<>();
+            final int total = fits.size();
+            final java.util.concurrent.atomic.AtomicInteger done =
+                    new java.util.concurrent.atomic.AtomicInteger();
+            ExecutorService meta = Executors.newFixedThreadPool(6);
+            for (final Site.Item it : fits) {
+                meta.execute(() -> {
+                    Site.Info f = Site.info(it.id);
+                    if (f.date != null && !f.date.isEmpty()) {
+                        synchronized (dates) {
+                            dates.put(it.id, f.date);
+                        }
+                    }
+                    int n = done.incrementAndGet();
+                    if (n % 8 == 0 && n < total) {
+                        ui.post(() -> {
+                            if (page != 1 || discTab != 0) return;
+                            View v = body.getChildAt(0);
+                            if (v instanceof TextView) {
+                                ((TextView) v).setText("正在整理上映日期… " + n + "/" + total);
+                            }
+                        });
+                    }
+                });
+            }
+            meta.shutdown();
+            try {
+                meta.awaitTermination(90, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (Throwable ignore) {
+            }
+            ui.post(() -> {
+                if (page != 1 || discTab != 0) return;
+                drawUpcoming(body, fits, dates);
+            });
+        });
+    }
+
+    private void drawUpcoming(LinearLayout body, List<Site.Item> items, Map<String, String> dates) {
+        body.removeAllViews();
+        body.addView(head("上映表 · 院线", items.size()));
+        java.util.TreeMap<String, List<Site.Item>> byMonth =
+                new java.util.TreeMap<>(java.util.Collections.<String>reverseOrder());
+        List<Site.Item> undated = new ArrayList<>();
+        for (Site.Item it : items) {
+            String d = dates.get(it.id);
+            if (d == null || d.length() < 7) {
+                undated.add(it);
+                continue;
+            }
+            String k = d.substring(0, 7);
+            List<Site.Item> l = byMonth.get(k);
+            if (l == null) {
+                l = new ArrayList<>();
+                byMonth.put(k, l);
+            }
+            l.add(it);
+        }
+        for (Map.Entry<String, List<Site.Item>> e : byMonth.entrySet()) {
+            final List<Site.Item> l = e.getValue();
+            l.sort((a, b) -> {
+                String da = dates.get(a.id);
+                String db = dates.get(b.id);
+                return (db == null ? "" : db).compareTo(da == null ? "" : da);
+            });
+            body.addView(monthLabel(e.getKey(), l.size()));
+            addDatedRows(body, l, dates);
+        }
+        if (!undated.isEmpty()) {
+            body.addView(monthLabel("未标首映日期", undated.size()));
+            addDatedRows(body, undated, dates);
+        }
+    }
+
+    private void addDatedRows(LinearLayout body, List<Site.Item> items, Map<String, String> dates) {
+        int gap = Ui.dp(this, 10);
+        int w = (getResources().getDisplayMetrics().widthPixels - Ui.dp(this, 28) - gap) / 2;
+        for (int i = 0; i < items.size(); i += 2) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+            rlp.leftMargin = Ui.dp(this, 14);
+            rlp.rightMargin = Ui.dp(this, 14);
+            rlp.bottomMargin = Ui.dp(this, 12);
+            body.addView(row, rlp);
+            for (int j = i; j < Math.min(i + 2, items.size()); j++) {
+                Site.Item it = items.get(j);
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(w, -2);
+                if (j == i) clp.rightMargin = gap;
+                row.addView(datedCard(it, w, dates.get(it.id)), clp);
+            }
+        }
+    }
+
+    /** 「2026-08」→「● 2026年8月　2 部」。 */
+    private View monthLabel(String ym, int count) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.HORIZONTAL);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setPadding(Ui.dp(this, 14), Ui.dp(this, 12), Ui.dp(this, 14), Ui.dp(this, 8));
+        TextView dot = Ui.label(this, "●", 10, Ui.ACCENT, true);
+        box.addView(dot);
+        String text = ym;
+        if (ym != null && ym.length() == 7 && ym.charAt(4) == '-') {
+            text = ym.substring(0, 4) + "年" + Integer.parseInt(ym.substring(5)) + "月";
+        }
+        TextView t = Ui.label(this, text, 17, Ui.TEXT, true);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, -2, 1);
+        tlp.leftMargin = Ui.dp(this, 7);
+        box.addView(t, tlp);
+        box.addView(Ui.label(this, count + " 部", 11, Ui.DIM, false));
+        return box;
+    }
+
+    /** 带首映日期角标的海报卡。 */
+    private View datedCard(final Site.Item it, int w, String date) {
+        FrameLayout box = new FrameLayout(this);
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        ImageView iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        c.addView(iv, new LinearLayout.LayoutParams(w, (int) (w * 1.42f)));
+        Covers.load(this, iv, it.id, it.poster, it.title, it.sub);
+        box.addView(c, new FrameLayout.LayoutParams(w, -2));
+        if (date != null && date.length() >= 10) {
+            TextView d = Ui.label(this, date.substring(5).replace('-', '/'), 10, 0xFFFFFFFF, true);
+            d.setBackground(Ui.round(this, 0x99000000, 5));
+            d.setPadding(Ui.dp(this, 5), Ui.dp(this, 2), Ui.dp(this, 5), Ui.dp(this, 2));
+            FrameLayout.LayoutParams dlp = new FrameLayout.LayoutParams(-2, -2);
+            dlp.gravity = Gravity.TOP | Gravity.RIGHT;
+            dlp.topMargin = Ui.dp(this, 6);
+            dlp.rightMargin = Ui.dp(this, 6);
+            box.addView(d, dlp);
+        }
+        TextView t = Ui.label(this, it.title, 12, 0xFFDCDCE2, false);
+        t.setMaxLines(1);
+        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-1, -2);
+        tlp.topMargin = Ui.dp(this, 5);
+        c.addView(t, tlp);
+        if (!empty(it.sub)) {
+            TextView s = Ui.label(this, it.sub, 10, Ui.DIM, false);
+            s.setMaxLines(1);
+            c.addView(s);
+        }
+        box.setOnClickListener(v -> open(it));
+        return box;
+    }
+
+    // ---------- 专题：两列海报卡（分批加载，避免一次塞上百个 ImageView） ----------
+
+    private static final int TOPIC_STEP = 24;
+
+    private void topicBoard(final LinearLayout body) {
+        pool.execute(() -> {
+            List<Site.Item> tops;
+            try {
+                tops = Site.topics();
+            } catch (Throwable t) {
+                tops = new ArrayList<Site.Item>();
+            }
+            final List<Site.Item> ft = tops;
+            ui.post(() -> {
+                if (page != 1 || discTab != 2) return;
+                body.removeAllViews();
+                if (ft.isEmpty()) {
+                    loading(body);
+                    return;
+                }
+                body.addView(head("专题合集", ft.size()));
+                final LinearLayout gridBox = new LinearLayout(this);
+                gridBox.setOrientation(LinearLayout.VERTICAL);
+                body.addView(gridBox);
+                final LinearLayout foot = new LinearLayout(this);
+                foot.setOrientation(LinearLayout.VERTICAL);
+                body.addView(foot);
+
+                final int[] shown = {0};
+                final Runnable[] fill = new Runnable[1];
+                fill[0] = () -> {
+                    int from = shown[0];
+                    int to = Math.min(ft.size(), from + TOPIC_STEP);
+                    addTopicCards(gridBox, ft, from, to);
+                    shown[0] = to;
+                    foot.removeAllViews();
+                    if (shown[0] < ft.size()) {
+                        TextView more = Ui.label(this,
+                                "继续加载（还有 " + (ft.size() - shown[0]) + " 个专题）", 13, Ui.ACCENT, true);
+                        more.setGravity(Gravity.CENTER);
+                        more.setBackground(Ui.round(this, Ui.CARD2, 16));
+                        more.setPadding(0, Ui.dp(this, 9), 0, Ui.dp(this, 9));
+                        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(-1, -2);
+                        mlp.leftMargin = Ui.dp(this, 14);
+                        mlp.rightMargin = Ui.dp(this, 14);
+                        mlp.topMargin = Ui.dp(this, 4);
+                        mlp.bottomMargin = Ui.dp(this, 14);
+                        more.setOnClickListener(v -> fill[0].run());
+                        foot.addView(more, mlp);
+                    }
+                };
+                fill[0].run();
+            });
+        });
+    }
+
+    private void addTopicCards(LinearLayout box, List<Site.Item> items, int from, int to) {
+        int gap = Ui.dp(this, 10);
+        int w = (getResources().getDisplayMetrics().widthPixels - Ui.dp(this, 28) - gap) / 2;
+        LinearLayout row = null;
+        for (int i = from; i < to; i++) {
+            if ((i - from) % 2 == 0) {
+                row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+                rlp.leftMargin = Ui.dp(this, 14);
+                rlp.rightMargin = Ui.dp(this, 14);
+                rlp.bottomMargin = Ui.dp(this, 12);
+                box.addView(row, rlp);
+            }
+            View card = topicCard(items.get(i), w);
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(w, -2);
+            if ((i - from) % 2 == 0) clp.rightMargin = gap;
+            row.addView(card, clp);
+        }
+    }
+
+    private View topicCard(final Site.Item it, int w) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        ImageView iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        c.addView(iv, new LinearLayout.LayoutParams(w, (int) (w * 0.56f)));
+        Covers.load(this, iv, it.id, it.poster, it.title, "");
+        TextView t = Ui.label(this, it.title, 12, 0xFFDCDCE2, false);
+        t.setMaxLines(1);
+        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-1, -2);
+        tlp.topMargin = Ui.dp(this, 5);
+        c.addView(t, tlp);
+        c.setOnClickListener(v -> openBoard(it.title, Site.topicPath(it.id)));
+        return c;
+    }
+
+    // ---------- 排行榜：二级榜单横滑 + 封面行 ----------
+
+    private void rankBoard(final LinearLayout body) {
+        pool.execute(() -> {
+            List<Site.Rank> rs;
+            try {
+                rs = Site.ranks();
+            } catch (Throwable t) {
+                rs = new ArrayList<Site.Rank>();
+            }
+            final List<Site.Rank> fr = rs;
+            ui.post(() -> {
+                if (page != 1 || discTab != 3) return;
+                drawRank(body, fr, 0);
+            });
+        });
+    }
+
+    private void drawRank(final LinearLayout body, final List<Site.Rank> rs, final int idx) {
+        body.removeAllViews();
+        if (rs.isEmpty()) {
+            loading(body);
+            return;
+        }
+        HorizontalScrollView hsv = new HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        LinearLayout tabs = new LinearLayout(this);
+        tabs.setOrientation(LinearLayout.HORIZONTAL);
+        tabs.setPadding(Ui.dp(this, 10), Ui.dp(this, 10), Ui.dp(this, 10), Ui.dp(this, 6));
+        for (int i = 0; i < rs.size(); i++) {
+            final int k = i;
+            TextView t = Ui.label(this, rs.get(i).title, 13, k == idx ? Ui.TEXT : Ui.SUB, k == idx);
+            if (k == idx) t.setBackground(Ui.round(this, Ui.ACCENT, 16));
+            t.setPadding(Ui.dp(this, 12), Ui.dp(this, 7), Ui.dp(this, 12), Ui.dp(this, 7));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+            lp.rightMargin = Ui.dp(this, 7);
+            t.setOnClickListener(v -> drawRank(body, rs, k));
+            tabs.addView(t, lp);
+        }
+        hsv.addView(tabs, new FrameLayout.LayoutParams(-2, -2));
+        body.addView(hsv, new LinearLayout.LayoutParams(-1, -2));
+
+        Site.Rank r = rs.get(Math.max(0, Math.min(idx, rs.size() - 1)));
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        body.addView(list);
+        int cap = Math.min(r.rows.size(), 20);
+        for (int i = 0; i < cap; i++) list.addView(rankItem(i + 1, r.rows.get(i)));
+    }
+
+    private View rankItem(final int no, final Site.Item it) {
+        FrameLayout card = new FrameLayout(this);
+        card.setBackground(Ui.round(this, Ui.CARD, 12));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
+        clp.leftMargin = Ui.dp(this, 14);
+        clp.rightMargin = Ui.dp(this, 14);
+        clp.bottomMargin = Ui.dp(this, 9);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(Ui.dp(this, 9), Ui.dp(this, 9), Ui.dp(this, 9), Ui.dp(this, 9));
+
+        final ImageView iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        row.addView(iv, new LinearLayout.LayoutParams(Ui.dp(this, 62), Ui.dp(this, 86)));
+        Covers.load(this, iv, it.id, "", it.title, it.sub);
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(0, -2, 1);
+        cp.leftMargin = Ui.dp(this, 10);
+        cp.rightMargin = Ui.dp(this, 34);
+        TextView t = Ui.label(this, it.title, 15, Ui.TEXT, true);
+        t.setMaxLines(1);
+        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        col.addView(t);
+        if (!empty(it.sub)) {
+            TextView s = Ui.label(this, it.sub, 11, Ui.DIM, false);
+            s.setMaxLines(2);
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, -2);
+            slp.topMargin = Ui.dp(this, 4);
+            col.addView(s, slp);
+        }
+        final TextView meta = Ui.label(this, "", 11, Ui.DIM, false);
+        meta.setMaxLines(1);
+        meta.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        meta.setVisibility(View.GONE);
+        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(-1, -2);
+        mlp.topMargin = Ui.dp(this, 4);
+        col.addView(meta, mlp);
+        row.addView(col, cp);
+        card.addView(row, new FrameLayout.LayoutParams(-1, -2));
+
+        TextView badge = Ui.label(this, no < 10 ? "0" + no : String.valueOf(no), 11, 0xFFFFFFFF, true);
+        badge.setGravity(Gravity.CENTER);
+        badge.setBackground(Ui.round(this, no <= 3 ? Ui.ACCENT : 0x77000000, 6));
+        FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(Ui.dp(this, 30), Ui.dp(this, 21));
+        blp.gravity = Gravity.TOP | Gravity.RIGHT;
+        blp.topMargin = Ui.dp(this, 9);
+        blp.rightMargin = Ui.dp(this, 9);
+        card.addView(badge, blp);
+
+        card.setOnClickListener(v -> open(it));
+
+        // 榜行只给影片 id：一次详情页请求同时补「海报 + 首映年 + 导演 / 主演」，落盘后不再请求
+        pool.execute(() -> {
+            final Site.Info f = Site.info(it.id);
+            ui.post(() -> {
+                if (!f.poster.isEmpty()) Covers.load(this, iv, it.id, f.poster, it.title, it.sub);
+                String line = metaLine(f);
+                if (!line.isEmpty()) {
+                    meta.setText(line);
+                    meta.setVisibility(View.VISIBLE);
+                }
+            });
+        });
+        return card;
+    }
+
+    /** 「2025 · 饺子 · 吕艳婷、囧森瑟夫」，缺哪段跳哪段。 */
+    private static String metaLine(Site.Info f) {
+        StringBuilder sb = new StringBuilder();
+        if (f != null && f.date != null && f.date.length() >= 4) sb.append(f.date, 0, 4);
+        if (f != null && !empty(f.director)) {
+            if (sb.length() > 0) sb.append(" · ");
+            sb.append(f.director);
+        }
+        if (f != null && !empty(f.actors)) {
+            if (sb.length() > 0) sb.append(" · ");
+            sb.append(f.actors);
+        }
+        return sb.toString();
     }
 
     private GradientDrawable gradientBox() {
         return new GradientDrawable(GradientDrawable.Orientation.TL_BR,
                 new int[]{0xFF3A0E16, 0xFF12060A, 0xFF08080A});
-    }
-
-    private View groupTitle(String t) {
-        TextView v = Ui.label(this, t, 16, Ui.TEXT, true);
-        v.setPadding(Ui.dp(this, 14), Ui.dp(this, 14), Ui.dp(this, 14), Ui.dp(this, 6));
-        return v;
-    }
-
-    private View topicRow(final Site.Item it) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(Ui.dp(this, 14), Ui.dp(this, 12), Ui.dp(this, 14), Ui.dp(this, 12));
-        row.addView(Ui.label(this, it.title, 15, Ui.TEXT, false), new LinearLayout.LayoutParams(0, -2, 1));
-        row.addView(Ui.label(this, "›", 15, Ui.DIM, false));
-        row.setOnClickListener(v -> openBoard(it.title, Site.topicPath(it.id)));
-        return row;
-    }
-
-    private View rankRow(int no, Site.Item it) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 14), Ui.dp(this, 10));
-        TextView n = Ui.label(this, no <= 3 ? String.valueOf(no) : "", 15, Ui.ACCENT, true);
-        n.setMinWidth(Ui.dp(this, 26));
-        row.addView(n);
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        col.addView(Ui.label(this, it.title, 14, Ui.TEXT, false));
-        if (!empty(it.sub)) col.addView(Ui.label(this, it.sub, 11, Ui.DIM, false));
-        row.addView(col, new LinearLayout.LayoutParams(0, -2, 1));
-        row.setOnClickListener(v -> open(it));
-        return row;
     }
 
     private View wideRow(final Site.Item it, int badgeNo) {

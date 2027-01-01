@@ -25,7 +25,6 @@ import android.widget.TextView;
 import android.widget.Toast;
 import android.widget.FrameLayout;
 import android.view.ViewGroup;
-import android.util.Log;
 
 import com.google.android.exoplayer2.C;
 import com.google.android.exoplayer2.ExoPlayer;
@@ -909,7 +908,6 @@ public class PlayerActivity extends Activity {
             ui.post(() -> {
                 switchingLine = false;
                 if (fr == null || fr.isEmpty()) {
-                    Log.w("qingbo", "switch failed " + name + " / " + fe);
                     // 手动点的线路坏了也照样往下自动找，别把用户卡在坏线路上
                     triedLines.add(name);
                     autoSwitchLine(name + " 这条线路取不到地址");
@@ -948,7 +946,6 @@ public class PlayerActivity extends Activity {
     }
 
     private void startPlay(String url) {
-        Log.i("qingbo", "startPlay url=" + url + " line=" + lineName);
         trustAll();
         DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory()
                 .setUserAgent(Net.UA)
@@ -1011,14 +1008,11 @@ public class PlayerActivity extends Activity {
                     for (int i = 0; i < g.length; i++) {
                         com.google.android.exoplayer2.Format f = g.getTrackFormat(i);
                         String mime = f.sampleMimeType == null ? "" : f.sampleMimeType;
-                        Log.i("qingbo", "SUB# " + i + " lang=" + f.language + " label=" + f.label
-                                + " mime=" + mime + " selected=" + g.isTrackSelected(i));
                         // HLS 自带的 cea-608 是个空伪轨，不能拿它当"有字幕"
                         if (mime.startsWith("application/cea") || mime.startsWith("text/cea")) continue;
                         has = true;
                     }
                 }
-                Log.i("qingbo", "SUB available=" + has);
                 subAvail = has;
                 if (btnSub != null) btnSub.setVisibility(has ? View.VISIBLE : View.GONE);
             }
@@ -1036,8 +1030,6 @@ public class PlayerActivity extends Activity {
             @Override public void onPlayerError(PlaybackException e) {
                 Throwable c = e.getCause();
                 String why = c == null ? e.getErrorCodeName() : c.getClass().getSimpleName();
-                Log.w("qingbo", "play err " + e.getErrorCodeName() + " / " + why + " / " + url
-                        + (c == null ? "" : " / " + c.getMessage()));
                 playBtn.setImageResource(R.drawable.ic_play);
                 autoSwitchLine("播放出错（" + e.getErrorCodeName() + "）");
             }
@@ -1070,7 +1062,6 @@ public class PlayerActivity extends Activity {
                         public boolean verify(String h, javax.net.ssl.SSLSession s) { return true; }
                     });
         } catch (Throwable e) {
-            Log.w("qingbo", "trustAll failed " + e);
         }
     }
 
