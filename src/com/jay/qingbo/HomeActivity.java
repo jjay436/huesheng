@@ -934,22 +934,86 @@ public class HomeActivity extends Activity {
         }
         et.setText(sb.toString());
         int pad = Ui.dp(this, 16);
-        FrameLayout box = new FrameLayout(this);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(pad, Ui.dp(this, 8), pad, 0);
-        box.addView(et, new FrameLayout.LayoutParams(-1, -2));
+
+        // 推荐源只做可点建议、不塞进内置源：guovin/iptv-api 频道最多，但里面链接失效得比较厉害，
+        // 混进内置列表会往「其它」组塞一堆播不出来的台，还拖慢首次拉源。
+        final String rec = "https://guovin.github.io/iptv-api/result.m3u";
+        TextView tip = Ui.label(this, "推荐源（频道多、部分链接会失效）：点这里填入 guovin", 12, Ui.DIM, false);
+        tip.setPadding(0, 0, 0, Ui.dp(this, 6));
+        tip.setOnClickListener(v -> {
+            String cur = et.getText().toString().trim();
+            if (!cur.contains(rec)) {
+                et.setText(cur.isEmpty() ? rec : cur + "\n" + rec);
+                et.setSelection(et.getText().length());
+            }
+        });
+        box.addView(tip, new LinearLayout.LayoutParams(-1, -2));
+        box.addView(et, new LinearLayout.LayoutParams(-1, -2));
 
         new AlertDialog.Builder(this)
                 .setTitle("自定义直播源")
                 .setView(box)
                 .setPositiveButton("保存并刷新", (d, w) -> {
-                    List<String> list = new ArrayList<>();
+                    final List<String> list = new ArrayList<>();
                     for (String x : et.getText().toString().split("\n")) {
                         x = x.trim();
                         if (!x.isEmpty()) list.add(x);
                     }
-                    Prefs.setLiveSources(this, list);
-                    toast("正在刷新直播源…");
-                    Live.load(this, () -> setDisc(4));
+                    // 只探新加的地址，老源不重复探；没有新增（或只是删源）就直接刷。
+                    final List<String> old = Prefs.liveSources(this);
+                    final List<String> add = new ArrayList<>();
+                    for (String x : list) {
+                        if (!old.contains(x)) add.add(x);
+                    }
+                    if (add.isEmpty()) {
+                        Prefs.setLiveSources(this, list);
+                        toast("正在刷新直播源…");
+                        Live.load(this, () -> setDisc(4));
+                        return;
+                    }
+                    toast("正在检测新源…");
+                    new Thread(() -> {
+                        int ok = 0, chans = 0, fail = 0;
+                        String badUrl = null, badWhy = null;
+                        for (String u : add) {
+                            String[] msg = new String[1];
+                            int n = Live.probe(u, msg);
+                            if (n > 0) {
+                                ok++;
+                                chans += n;
+                            } else {
+                                fail++;
+                                if (badUrl == null) {
+                                    badUrl = u;
+                                    badWhy = n == 0
+                                            ? "地址能下载，但解析不到可用频道（可能是纯 IPv6 源，或清单格式不认识）"
+                                            : msg[0];
+                                }
+                            }
+                        }
+                        final int okF = ok, chF = chans, failF = fail;
+                        final String badF = badUrl, whyF = badWhy;
+                        ui.post(() -> {
+                            if (okF == 0) {
+                                new AlertDialog.Builder(this)
+                                        .setTitle("源不可用")
+                                        .setMessage(badF + "\n\n原因：" + whyF
+                                                + "\n\n这条没有写进配置，原来的源保持不变。")
+                                        .setPositiveButton("知道了", null)
+                                        .show();
+                                return;
+                            }
+                            Prefs.setLiveSources(this, list);
+                            String t = "已加入 " + okF + " 条源（" + chF + " 台），正在刷新…";
+                            if (failF > 0) t = "已加入 " + okF + " 条源（" + chF + " 台），另有 "
+                                    + failF + " 条没测通，正在刷新…";
+                            toast(t);
+                            Live.load(this, () -> setDisc(4));
+                        });
+                    }, "live-probe").start();
                 })
                 .setNegativeButton("取消", null)
                 .show();

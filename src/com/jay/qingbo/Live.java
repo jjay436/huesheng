@@ -30,6 +30,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
 
 /**
@@ -97,6 +98,15 @@ public final class Live {
     private static final String[] GROUP_ORDER = {
             "央视频道", "卫视频道", "地方频道", "港澳台", "体育", "影视", "纪录", "少儿", "其它"
     };
+
+    /**
+     * 有的源（guovin/iptv-api 之类）会把「更新时间」做成一条频道挂在最前面，名字就是纯时间戳，
+     * 不做过滤的话它会冒充电视台混进「其它」组，点开必定播不出来。
+     */
+    private static final Pattern TS_NAME =
+            Pattern.compile("^\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2}([ T]\\d{1,2}:\\d{2}(:\\d{2})?)?$");
+    /** 元数据型 group-title：更新时间、公告、支持作者、加群之类，整条丢掉。 */
+    private static final Pattern META_GROUP = Pattern.compile("更新|公告|作者|二维码|群|订阅");
 
     private static final Object LOCK = new Object();
     /** m3u 合并出来的电视台。 */
@@ -273,6 +283,28 @@ public final class Live {
         }).start();
     }
 
+    // ---------------- 探源 ----------------
+
+    /**
+     * 「源 +」保存前先探一次：能解析出几台就返回几台，取不到返回 -1（原因写进 msg[0]）。
+     * 只做一次普通 GET + 解析，不写缓存、不动现有列表。
+     */
+    public static int probe(String url, String[] msg) {
+        try {
+            String body = httpGet(url, 12000);
+            List<Ch> one = parse(body, hasIPv6());
+            if (msg != null && msg.length > 0) msg[0] = null;
+            return one.size();
+        } catch (Throwable t) {
+            if (msg != null && msg.length > 0) {
+                String s = t.getMessage();
+                msg[0] = s == null || s.isEmpty() ? t.getClass().getSimpleName() : s;
+            }
+            Log.w("qingbo", "live probe fail " + url + " / " + t);
+            return -1;
+        }
+    }
+
     // ---------------- 拉源 ----------------
 
     private static void refresh(Context c) {
@@ -336,8 +368,10 @@ public final class Live {
             if (name.isEmpty()) name = attr(extinf, "tvg-name");
             if (name.isEmpty()) continue;
             if (name.contains("支持作者") || name.contains("更新时间") || name.contains("公告")) continue;
+            if (TS_NAME.matcher(name).matches()) continue;
             String logo = attr(extinf, "tvg-logo");
             String g = attr(extinf, "group-title");
+            if (g != null && META_GROUP.matcher(g).find()) continue;
             out.add(new Ch(name, tidyGroup(g, name), url, logo));
         }
         return out;
