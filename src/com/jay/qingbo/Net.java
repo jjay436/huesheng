@@ -54,6 +54,11 @@ public final class Net {
      * 所以先用域名，失败了再退回来，把结果记下来。
      */
     private static volatile int routeMode = 0;
+    /**
+     * 域名这条路刚失败的时刻。60 秒内不再先试域名、直接走 IP 落点，
+     * 否则每个请求都要先白等一次连接超时，列表和详情就会一顿一顿地慢。
+     */
+    private static volatile long domainFailAt = 0;
     private static volatile boolean domestic = true;
     private static volatile boolean trustInstalled = false;
     private static volatile SSLSocketFactory looseFactory = null;
@@ -149,12 +154,15 @@ public final class Net {
         String path = pathOf(url);
         if (proxy == null && path != null) {
             // 先走域名（和官方 App 一致，手机上有 VPN/Clash 时这条路才通）
-            if (routeMode != 2) {
+            boolean domainCool = System.currentTimeMillis() - domainFailAt < 60000L;
+            if (routeMode != 2 && !domainCool) {
                 try {
                     String ok = getPlain(BASE + path, referer);
                     routeMode = 1;
+                    domainFailAt = 0;
                     return ok;
                 } catch (IOException e) {
+                    domainFailAt = System.currentTimeMillis();
                     if (routeMode == 1) routeMode = 0;
                 }
             }
@@ -476,7 +484,7 @@ public final class Net {
             URL u = new URL(cur);
             HttpURLConnection c = (HttpURLConnection) (proxy == null ? u.openConnection() : u.openConnection(proxy));
             c.setRequestMethod("GET");
-            c.setConnectTimeout(8000);
+            c.setConnectTimeout(4000);
             c.setReadTimeout(15000);
             c.setInstanceFollowRedirects(false);
             c.setRequestProperty("User-Agent", UA);

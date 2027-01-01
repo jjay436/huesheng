@@ -583,6 +583,39 @@ public final class Site {
     public static final String DISCOVER_UPCOMING = "/topic/detail/646-.html";
     public static final String DISCOVER_NETFLIX = "/label/netflix.html";
 
+    /**
+     * 上映表的数据池：站点没有现成的「即将上映」专题，就把近三年的院线年度专题合起来当候选池，
+     * 再由上层用详情页的首映日期自己切「即将上映 / 正在热映」两段。合并去重后条目比单一专题多一倍。
+     */
+    public static final String[] UPCOMING_SOURCES = {
+            "/topic/detail/900-.html",   // 2027 院线
+            "/topic/detail/646-.html",   // 2026 院线
+            "/topic/detail/532-.html"    // 2025 院线
+    };
+
+    private static List<Item> upCache;
+    private static long upCacheAt;
+
+    /** 候选池缓存 30 分钟：切「即将/热映」或换排序方向时不再重拉页面。 */
+    public static synchronized List<Item> upcoming() {
+        long now = System.currentTimeMillis();
+        if (upCache != null && now - upCacheAt < 30 * 60 * 1000L) return new ArrayList<Item>(upCache);
+        Map<String, Item> merged = new LinkedHashMap<String, Item>();
+        for (String p : UPCOMING_SOURCES) {
+            try {
+                for (Item it : list(p)) {
+                    if (!merged.containsKey(it.id)) merged.put(it.id, it);
+                }
+            } catch (Throwable ignore) {
+            }
+        }
+        upCache = new ArrayList<Item>(merged.values());
+        // 上限 180：每个条目后面都要抓一次详情页取首映日期，太多会被站点限流，也拖慢第一次「整理」
+        if (upCache.size() > 180) upCache = new ArrayList<Item>(upCache.subList(0, 180));
+        upCacheAt = now;
+        return new ArrayList<Item>(upCache);
+    }
+
     /** 专题合集页里的一条专题（策展片单）。 */
     public static List<Item> topics() throws IOException {
         String html = fetch("/topic/home.html");

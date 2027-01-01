@@ -209,7 +209,7 @@ public class PlayerActivity extends Activity {
         updateTitle();
         refreshLineChip();
 
-        findViewById(R.id.btn_back).setOnClickListener(v -> finish());
+        findViewById(R.id.btn_back).setOnClickListener(v -> onBackPressed());
         findViewById(R.id.btn_ext).setOnClickListener(v -> openExternal());
         findViewById(R.id.btn_full).setOnClickListener(v -> toggleFull());
         // 换线路挪到选集条左侧，点它弹线路列表（原地切，不跳回详情页）
@@ -616,12 +616,25 @@ public class PlayerActivity extends Activity {
     @Override
     public void onConfigurationChanged(Configuration cfg) {
         super.onConfigurationChanged(cfg);
+        // 物理旋转会和「全屏」标记脱节：横屏就当全屏、竖屏就当小屏，
+        // 否则横屏时按返回会直接退出播放页，而不是回到小屏
+        if (cfg.orientation == Configuration.ORIENTATION_LANDSCAPE && !full) {
+            full = true;
+            applyImmersive(true);
+            showControls(true);
+        } else if (cfg.orientation == Configuration.ORIENTATION_PORTRAIT && full) {
+            full = false;
+            applyImmersive(false);
+        }
         videoFrame.post(this::applyVideoSize);
     }
 
     @Override
     public void onBackPressed() {
-        if (full) {
+        boolean land = getResources().getConfiguration().orientation
+                == Configuration.ORIENTATION_LANDSCAPE;
+        if (full || land) {
+            if (!full) full = true;   // 状态先补正，toggleFull 才会走「退出全屏」这一支
             toggleFull();
             return;
         }

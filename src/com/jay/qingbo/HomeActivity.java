@@ -53,9 +53,9 @@ public class HomeActivity extends Activity {
 
 
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private final ExecutorService pool = Executors.newFixedThreadPool(3);
+    private final ExecutorService pool = Executors.newFixedThreadPool(4);
     /** 封面图专用池：宫格里几十上百张图不能跟取播地址、拉列表抢同一批线程。 */
-    private final ExecutorService imgPool = Executors.newFixedThreadPool(3);
+    private final ExecutorService imgPool = Executors.newFixedThreadPool(6);
     /** B 站取地址在飞，防连点重复开页。 */
     private boolean biliPicking;
     /** 直播页的重绘入口（分组切换/探测出结果后局部刷新用）。 */
@@ -66,6 +66,10 @@ public class HomeActivity extends Activity {
     private boolean livePingBusy;
     /** 本次进程最多探多少个台，防止几百条地址把流量和时间都吃光。 */
     private int livePingBudget = 60;
+    /** 上映表：true = 只看即将上映（默认），false = 正在热映。 */
+    private boolean upSoon = true;
+    /** 上映表排序方向：true = 按上映时间正序（最早的先），false = 倒序（最新的先）。 */
+    private boolean upAsc = true;
     private final Map<String, List<Site.Item>> cache = new HashMap<String, List<Site.Item>>();
     private final Map<String, List<Site.Rank>> rankCache = new HashMap<String, List<Site.Rank>>();
 
@@ -1735,17 +1739,18 @@ public class HomeActivity extends Activity {
     // ---------- 上映表：先取全量，再按首映月份分组（首映日期落盘，第二次进来秒开） ----------
 
     private void upcomingBoard(final LinearLayout body) {
+        final TextView hint = Ui.label(this, "正在整理上映日期…", 13, Ui.SUB, false);
+        hint.setPadding(Ui.dp(this, 14), Ui.dp(this, 42), Ui.dp(this, 14), 0);
         ui.post(() -> {
             if (page != 1 || discTab != 0) return;
             body.removeAllViews();
-            TextView p = Ui.label(this, "正在整理上映日期…", 13, Ui.SUB, false);
-            p.setPadding(Ui.dp(this, 14), Ui.dp(this, 42), Ui.dp(this, 14), 0);
-            body.addView(p);
+            body.addView(upSwitch());
+            body.addView(hint);
         });
         pool.execute(() -> {
             List<Site.Item> items;
             try {
-                items = Site.list(Site.DISCOVER_UPCOMING);
+                items = Site.upcoming();
             } catch (Throwable t) {
                 items = new ArrayList<Site.Item>();
             }
@@ -1754,6 +1759,7 @@ public class HomeActivity extends Activity {
                 ui.post(() -> {
                     if (page != 1 || discTab != 0) return;
                     body.removeAllViews();
+                    body.addView(upSwitch());
                     loading(body);
                 });
                 return;
@@ -1762,7 +1768,7 @@ public class HomeActivity extends Activity {
             final int total = fits.size();
             final java.util.concurrent.atomic.AtomicInteger done =
                     new java.util.concurrent.atomic.AtomicInteger();
-            ExecutorService meta = Executors.newFixedThreadPool(6);
+            ExecutorService meta = Executors.newFixedThreadPool(10);
             for (final Site.Item it : fits) {
                 meta.execute(() -> {
                     Site.Info f = Site.info(it.id);
@@ -1775,10 +1781,7 @@ public class HomeActivity extends Activity {
                     if (n % 8 == 0 && n < total) {
                         ui.post(() -> {
                             if (page != 1 || discTab != 0) return;
-                            View v = body.getChildAt(0);
-                            if (v instanceof TextView) {
-                                ((TextView) v).setText("正在整理上映日期… " + n + "/" + total);
-                            }
+                            hint.setText("正在整理上映日期… " + n + "/" + total);
                         });
                     }
                 });
@@ -1795,39 +1798,123 @@ public class HomeActivity extends Activity {
         });
     }
 
+    /** 上映表顶部：即将上映 / 正在热映 二级分段，右端是排序方向按钮。 */
+    private View upSwitch() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 14), Ui.dp(this, 2));
+
+        String[] names = {"即将上映", "正在热映"};
+        for (int i = 0; i < names.length; i++) {
+            final boolean soon = i == 0;
+            boolean on = upSoon == soon;
+            TextView t = Ui.label(this, names[i], 14, on ? Ui.TEXT : 0xFF9A9AA2, on);
+            t.setGravity(Gravity.CENTER);
+            t.setPadding(Ui.dp(this, 14), Ui.dp(this, 6), Ui.dp(this, 14), Ui.dp(this, 6));
+            t.setBackground(Ui.round(this, on ? 0x33FF8A3D : 0x14FFFFFF, 15));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+            lp.rightMargin = Ui.dp(this, 8);
+            t.setOnClickListener(v -> {
+                if (upSoon == soon) return;
+                upSoon = soon;
+                upAsc = soon;          // 即将上映按「最近的先到」，热映按「最新的在上」
+                renderDisc();
+            });
+            row.addView(t, lp);
+        }
+        row.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+
+        TextView sort = Ui.label(this, upAsc ? "按上映时间 ↑" : "按上映时间 ↓", 12, Ui.ACCENT, true);
+        sort.setPadding(Ui.dp(this, 10), Ui.dp(this, 5), Ui.dp(this, 10), Ui.dp(this, 5));
+        sort.setBackground(Ui.round(this, 0x1FFFFFFF, 13));
+        sort.setOnClickListener(v -> {
+            upAsc = !upAsc;
+            renderDisc();
+        });
+        row.addView(sort);
+        return row;
+    }
+
+    /** 今天 yyyy-MM-dd，用来判断一部片是待映还是在映。 */
+    private String todayStr() {
+        return new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(new java.util.Date());
+    }
+
+    /** "2026-08-14" → "2026-08"；没有日期给个兜底段名。 */
+    private String monthOf(String d) {
+        return (d != null && d.length() >= 7) ? d.substring(0, 7) : "日期待定";
+    }
+
+    /** 距今天多少天：正数=还有 N 天，0=今天，负数=已上映 N 天，MIN_VALUE=不知道。 */
+    private int daysFromToday(String d) {
+        if (d == null || d.length() < 10) return Integer.MIN_VALUE;
+        try {
+            java.text.SimpleDateFormat f =
+                    new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US);
+            long a = f.parse(d).getTime();
+            long b = f.parse(todayStr()).getTime();
+            return (int) Math.round((a - b) / 86400000.0);
+        } catch (Throwable t) {
+            return Integer.MIN_VALUE;
+        }
+    }
+
     private void drawUpcoming(LinearLayout body, List<Site.Item> items, Map<String, String> dates) {
         body.removeAllViews();
-        body.addView(head("上映表 · 院线", items.size()));
-        java.util.TreeMap<String, List<Site.Item>> byMonth =
-                new java.util.TreeMap<>(java.util.Collections.<String>reverseOrder());
+        body.addView(upSwitch());
+
+        String today = todayStr();
+        List<Site.Item> soon = new ArrayList<>();
+        List<Site.Item> shown = new ArrayList<>();
         List<Site.Item> undated = new ArrayList<>();
         for (Site.Item it : items) {
             String d = dates.get(it.id);
-            if (d == null || d.length() < 7) {
+            if (d == null || d.length() < 10) {
                 undated.add(it);
                 continue;
             }
-            String k = d.substring(0, 7);
-            List<Site.Item> l = byMonth.get(k);
-            if (l == null) {
-                l = new ArrayList<>();
-                byMonth.put(k, l);
+            if (d.compareTo(today) >= 0) soon.add(it);
+            else shown.add(it);
+        }
+
+        final List<Site.Item> pool = upSoon ? soon : shown;
+        final boolean asc = upAsc;
+        pool.sort((a, b) -> {
+            String da = dates.get(a.id) == null ? "" : dates.get(a.id);
+            String db = dates.get(b.id) == null ? "" : dates.get(b.id);
+            return asc ? da.compareTo(db) : db.compareTo(da);
+        });
+        body.addView(head((upSoon ? "即将上映" : "正在热映") + " · 院线", pool.size()));
+
+        // 按月分段：pool 已经按上映时间排过，这里只负责在月份切换处插一条月份条
+        String cur = null;
+        List<Site.Item> month = new ArrayList<>();
+        for (Site.Item it : pool) {
+            String k = monthOf(dates.get(it.id));
+            if (cur == null) cur = k;
+            if (!k.equals(cur)) {
+                body.addView(monthLabel(cur, month.size()));
+                addDatedRows(body, month, dates);
+                month = new ArrayList<>();
+                cur = k;
             }
-            l.add(it);
+            month.add(it);
         }
-        for (Map.Entry<String, List<Site.Item>> e : byMonth.entrySet()) {
-            final List<Site.Item> l = e.getValue();
-            l.sort((a, b) -> {
-                String da = dates.get(a.id);
-                String db = dates.get(b.id);
-                return (db == null ? "" : db).compareTo(da == null ? "" : da);
-            });
-            body.addView(monthLabel(e.getKey(), l.size()));
-            addDatedRows(body, l, dates);
+        if (!month.isEmpty()) {
+            body.addView(monthLabel(cur, month.size()));
+            addDatedRows(body, month, dates);
         }
-        if (!undated.isEmpty()) {
-            body.addView(monthLabel("未标首映日期", undated.size()));
+        // 站点没写首映日期的片子只可能在「即将上映」里当补充，免得待映片漏掉
+        if (upSoon && !undated.isEmpty()) {
+            body.addView(monthLabel("日期待定", undated.size()));
             addDatedRows(body, undated, dates);
+        }
+        if (pool.isEmpty() && (!upSoon || undated.isEmpty())) {
+            TextView e = Ui.label(this, upSoon ? "暂时没有标了上映日期的待映片" : "暂时没有在映片", 13, Ui.SUB, false);
+            e.setGravity(Gravity.CENTER);
+            e.setPadding(0, Ui.dp(this, 46), 0, 0);
+            body.addView(e);
         }
     }
 
@@ -1886,9 +1973,9 @@ public class HomeActivity extends Activity {
             d.setBackground(Ui.round(this, 0x99000000, 5));
             d.setPadding(Ui.dp(this, 5), Ui.dp(this, 2), Ui.dp(this, 5), Ui.dp(this, 2));
             FrameLayout.LayoutParams dlp = new FrameLayout.LayoutParams(-2, -2);
-            dlp.gravity = Gravity.TOP | Gravity.RIGHT;
-            dlp.topMargin = Ui.dp(this, 6);
-            dlp.rightMargin = Ui.dp(this, 6);
+            dlp.gravity = Gravity.START | Gravity.BOTTOM;
+            dlp.leftMargin = Ui.dp(this, 6);
+            dlp.bottomMargin = Ui.dp(this, 6);
             box.addView(d, dlp);
         }
         TextView t = Ui.label(this, it.title, 12, 0xFFDCDCE2, false);
@@ -1897,6 +1984,15 @@ public class HomeActivity extends Activity {
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-1, -2);
         tlp.topMargin = Ui.dp(this, 5);
         c.addView(t, tlp);
+        // 片名下面补一行距今天数：待映的写「还有 N 天」，在映的写「已上映 N 天」
+        int dn = daysFromToday(date);
+        if (dn != Integer.MIN_VALUE) {
+            String cdText = dn > 0 ? ("还有 " + dn + " 天") : (dn == 0 ? "今天上映" : ("已上映 " + (-dn) + " 天"));
+            TextView cd = Ui.label(this, cdText, 10, dn > 0 ? Ui.ACCENT : Ui.DIM, dn > 0);
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
+            clp.topMargin = Ui.dp(this, 2);
+            c.addView(cd, clp);
+        }
         if (!empty(it.sub)) {
             TextView s = Ui.label(this, it.sub, 10, Ui.DIM, false);
             s.setMaxLines(1);
