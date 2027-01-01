@@ -123,6 +123,7 @@ public class HomeActivity extends Activity {
         super.onCreate(b);
         Net.applyLine(Prefs.line(this), Prefs.proxy(this));
         Net.installTrustAll();
+        Net.warmUp();                 // 开屏这几秒先把到站点的长连接握好，首屏请求直接复用
         Cache.init(this);
         Site.warmAll(() -> runOnUiThread(this::refreshTopicRows));
         getWindow().setFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS, 0);

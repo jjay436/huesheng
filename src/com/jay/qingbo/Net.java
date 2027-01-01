@@ -28,6 +28,17 @@ import javax.net.ssl.X509TrustManager;
  */
 public final class Net {
 
+    static {
+        // 站点首字节其实很快（同机实测：复用连接 90ms，新建 TLS 要 0.7~2.5s），
+        // 慢在每条请求都重新握手。把连接池放宽、复用时间拉长，长连接就能一直留着用。
+        try {
+            System.setProperty("http.keepAlive", "true");
+            System.setProperty("http.maxConnections", "8");
+            System.setProperty("http.keepAliveDuration", "60000");
+        } catch (Throwable ignore) {
+        }
+    }
+
     public static final String HOST = Cfg.HOST_NAME;
     public static final String BASE = Cfg.BASE_URL;
     /** 最近一次取图时的 HTTP 状态码（0 = 连不上/超时），用来区分"这个地址真的没图"和"这次网络抖了"。 */
@@ -145,6 +156,19 @@ public final class Net {
     }
 
     // ---------------- 对外接口 ----------------
+
+    /**
+     * 启动时先在后台开一条到站点的连接：把 DNS 与 TLS 握手这些固定开销挪到开屏那两秒里，
+     * 首屏几个列表请求回来时就能直接复用这条连接。
+     */
+    public static void warmUp() {
+        try {
+            new Thread(() -> {
+                try { getPlain(BASE + "/", BASE + "/"); } catch (Throwable ignore) { }
+            }, "net-warm").start();
+        } catch (Throwable ignore) {
+        }
+    }
 
     public static String get(String url) throws IOException {
         return get(url, BASE + "/");
@@ -500,13 +524,19 @@ public final class Net {
                 continue;
             }
             if (code != 200) {
+                try {
+                    InputStream es = c.getErrorStream();
+                    if (es != null) es.close();
+                } catch (Exception ignore) {
+                }
                 c.disconnect();
                 throw new IOException("HTTP " + code);
             }
             InputStream in = c.getInputStream();
             if ("gzip".equalsIgnoreCase(c.getContentEncoding())) in = new GZIPInputStream(in);
             String body = new String(readToEnd(in), "UTF-8");
-            c.disconnect();
+            // 这里绝对不能 disconnect：一断连接就得重新 DNS + TLS 握手（0.7~2.5s），
+            // 读干并关闭输入流即可，连接会回到池里给下一条请求复用（首字节 90ms 级）。
             return body;
         }
         throw new IOException("重定向层数过多");
