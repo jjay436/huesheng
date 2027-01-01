@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">汇声</string>
+    <string name="hint_search">搜片名 / 演员</string>
+    <string name="tab_search">搜索</string>
+    <string name="tab_cat">分类</string>
+    <string name="tab_fav">收藏</string>
+    <string name="tab_hist">历史</string>
+    <string name="recent">最近搜索</string>
+    <string name="clear">清空</string>
+</resources>

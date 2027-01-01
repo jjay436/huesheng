@@ -1,0 +1,1789 @@
+package com.jay.qingbo;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextWatcher;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * 主界面：顶栏 品牌 + 搜索框，下面一排可横滑的频道 tab，
+ * 首页是「顶部大图轮播 + 每日推荐横排 + 分段横排」，底部 4 个 tab：首页 / 发现 / 看啥片 / 我的。
+ *
+ * 只搬结构，不搬推广：原 App 首页那面 5×5 广告图标墙、开屏轮播广告、底栏"游戏"（博彩小游戏）
+ * 一律不做；原 App 顶部 tab 末尾的"福利"也不做。
+ */
+public class HomeActivity extends Activity {
+
+
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final ExecutorService pool = Executors.newFixedThreadPool(3);
+    private final Map<String, List<Site.Item>> cache = new HashMap<String, List<Site.Item>>();
+    private final Map<String, List<Site.Rank>> rankCache = new HashMap<String, List<Site.Rank>>();
+
+    private FrameLayout root;
+    private FrameLayout contentBox;
+    private FrameLayout overlay;
+    private LinearLayout tabBar;
+    private HorizontalScrollView tabScroll;
+    private HorizontalScrollView subScroll;
+    private LinearLayout subRow;
+    private int subIdx = 0;   // 0=全部，其余下标对应 Site.subTabs
+
+    private LinearLayout homeCol;      // 首页滚动内容
+    private ScrollView homeScroll;
+    private LinearLayout discCol;      // 发现
+    private LinearLayout feedCol;      // 看啥片
+    private LinearLayout mineCol;      // 我的
+    private LinearLayout mineHead;
+    private LinearLayout favCount;
+
+    private int page = 0;              // 0 首页 1 发现 2 看啥片 3 我的
+    private int topTab = 0;
+    private int discTab = 0;
+    private int feedTab = 0;
+    private int seq = 0;
+
+    private final TextView[] tabLabels = new TextView[10];
+    private final LinearLayout[] navItems = new LinearLayout[4];
+    private final Ico[] navIco = new Ico[4];
+    private final TextView[] navLabel = new TextView[4];
+
+    private ScrollView feedScroll;
+    private ScrollView discScroll;
+    private Feed feed;
+    private Runnable heroTick;
+
+    private TextView limitTip;
+    private Runnable limitRetry;
+    private int limitTries = 0;
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        Net.applyLine(Prefs.line(this), Prefs.proxy(this));
+        Net.installTrustAll();
+        Cache.init(this);
+        Site.warmAll(() -> runOnUiThread(this::refreshTopicRows));
+        getWindow().setFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS, 0);
+        root = new FrameLayout(this);
+        root.setBackgroundColor(Ui.BG);
+        setContentView(root);
+
+        LinearLayout shell = new LinearLayout(this);
+        shell.setOrientation(LinearLayout.VERTICAL);
+        shell.setBackgroundColor(Ui.BG);
+        root.addView(shell, new FrameLayout.LayoutParams(-1, -1));
+
+        shell.addView(buildTopBar());
+        shell.addView(buildTabBar());
+
+        SwipeBox box = new SwipeBox(this);
+        contentBox = box;
+        box.setListener(dir -> { if (page == 0) switchTop(dir); });
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, 0, 1);
+        shell.addView(contentBox, clp);
+
+        shell.addView(buildNav());
+
+        limitTip = Ui.label(this, "站点暂时限流，正在自动重试…", 12, 0xFFFFFFFF, false);
+        limitTip.setGravity(Gravity.CENTER);
+        Ui.padding(limitTip, this, 14, 8, 14, 8);
+        limitTip.setBackground(Ui.round(this, 0xFF2A2A2E, 18));
+        FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(-2, -2);
+        tlp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        tlp.bottomMargin = Ui.dp(this, 92);
+        limitTip.setLayoutParams(tlp);
+        limitTip.setVisibility(View.GONE);
+        root.addView(limitTip);
+
+        overlay = new FrameLayout(this);
+        root.addView(overlay, new FrameLayout.LayoutParams(-1, -1));
+
+        buildHomeView();
+        buildDiscView();
+        buildFeedView();
+        buildMineView();
+        applyIntent(getIntent());
+        syncTabStyle();
+        scrollTabIntoView(topTab);
+
+        if (b == null && getIntent().getStringExtra("kw") != null) openSearch(getIntent().getStringExtra("kw"));
+    }
+
+    /** 调试/外部入口：--ei page 0..3 --ei tab 0..8 --es kw 关键词。 */
+    private void applyIntent(Intent in) {
+        int tb = in.getIntExtra("tab", -1);
+        if (tb >= 0 && tb < Site.TOP_TABS.length) topTab = tb;
+        int pg = in.getIntExtra("page", 0);
+        if (pg < 0 || pg > 3) pg = 0;
+        if (in.getIntExtra("disc", -1) >= 0) discTab = Math.max(0, Math.min(3, in.getIntExtra("disc", 0)));
+        setPage(pg);
+    }
+
+    // ===================== 顶栏 / tab / 底栏 =====================
+
+    private View buildTopBar() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackgroundColor(Ui.BG);
+        Ui.padding(bar, this, 14, 10, 14, 8);
+
+        TextView logo = Ui.label(this, "汇声", 19, Ui.TEXT, true);
+        logo.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        bar.addView(logo);
+
+        LinearLayout field = new LinearLayout(this);
+        field.setOrientation(LinearLayout.HORIZONTAL);
+        field.setGravity(Gravity.CENTER_VERTICAL);
+        field.setBackground(Ui.round(this, 0xFF1B1B1F, 16));
+        Ui.padding(field, this, 12, 0, 10, 0);
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(0, Ui.dp(this, 32), 1);
+        flp.leftMargin = Ui.dp(this, 12);
+        bar.addView(field, flp);
+        TextView hint = Ui.label(this, "搜索您想看的影片", 13, 0xFF7C7C82, false);
+        field.addView(hint, new LinearLayout.LayoutParams(0, -2, 1));
+        ImageView mag = new ImageView(this);
+        mag.setImageResource(R.drawable.ic_search);
+        field.addView(mag, new LinearLayout.LayoutParams(Ui.dp(this, 15), Ui.dp(this, 15)));
+        field.setOnClickListener(v -> openSearch(""));
+        return bar;
+    }
+
+    private View buildTabBar() {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setBackgroundColor(Ui.BG);
+
+        tabScroll = new HorizontalScrollView(this);
+        tabScroll.setHorizontalScrollBarEnabled(false);
+        tabBar = new LinearLayout(this);
+        tabBar.setOrientation(LinearLayout.HORIZONTAL);
+        tabBar.setGravity(Gravity.CENTER_VERTICAL);
+        tabBar.setPadding(Ui.dp(this, 14), 0, Ui.dp(this, 14), 0);
+        tabScroll.addView(tabBar, new HorizontalScrollView.LayoutParams(-2, -1));
+        wrap.addView(tabScroll, new LinearLayout.LayoutParams(-1, Ui.dp(this, 38)));
+
+        subScroll = new HorizontalScrollView(this);
+        subScroll.setHorizontalScrollBarEnabled(false);
+        subScroll.setVisibility(View.GONE);
+        subRow = new LinearLayout(this);
+        subRow.setOrientation(LinearLayout.HORIZONTAL);
+        subRow.setGravity(Gravity.CENTER_VERTICAL);
+        subRow.setPadding(Ui.dp(this, 14), 0, Ui.dp(this, 14), Ui.dp(this, 10));
+        subScroll.addView(subRow, new HorizontalScrollView.LayoutParams(-2, -1));
+        wrap.addView(subScroll, new LinearLayout.LayoutParams(-1, Ui.dp(this, 40)));
+
+        for (int i = 0; i < Site.TOP_TABS.length; i++) {
+            final int idx = i;
+            TextView t = Ui.label(this, Site.TOP_TABS[i][0], 15, 0xFFB6B6BC, false);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+            lp.rightMargin = Ui.dp(this, 22);
+            t.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 4));
+            t.setOnClickListener(v -> {
+                if (topTab == idx && page == 0) return;
+                topTab = idx;
+                subIdx = 0;
+                setPage(0);
+                renderSub();
+                renderHome();
+                syncTabStyle();
+                scrollTabIntoView(idx);
+            });
+            tabLabels[i] = t;
+            tabBar.addView(t, lp);
+        }
+        return wrap;
+    }
+
+    private View buildNav() {
+        LinearLayout nav = new LinearLayout(this);
+        nav.setOrientation(LinearLayout.HORIZONTAL);
+        nav.setBackgroundColor(0xFF0B0B0D);
+        nav.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 16));
+        String[] names = {"首页", "发现", "看啥片", "我的"};
+        for (int i = 0; i < 4; i++) {
+            final int idx = i;
+            LinearLayout item = new LinearLayout(this);
+            item.setOrientation(LinearLayout.VERTICAL);
+            item.setGravity(Gravity.CENTER);
+            Ico ic = new Ico(this, i);
+            item.addView(ic, new LinearLayout.LayoutParams(Ui.dp(this, 22), Ui.dp(this, 22)));
+            TextView lb = Ui.label(this, names[i], 10, Ui.SUB, false);
+            LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(-2, -2);
+            llp.topMargin = Ui.dp(this, 3);
+            item.addView(lb, llp);
+            item.setOnClickListener(v -> setPage(idx));
+            navItems[i] = item;
+            navIco[i] = ic;
+            navLabel[i] = lb;
+            nav.addView(item, new LinearLayout.LayoutParams(0, -2, 1));
+        }
+        return nav;
+    }
+
+    /** 底栏小图标：自家画的，不用图片资源。 */
+    static class Ico extends View {
+        private final int type;
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private boolean on;
+
+        Ico(Context c, int type) {
+            super(c);
+            this.type = type;
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeCap(Paint.Cap.ROUND);
+            p.setStrokeJoin(Paint.Join.ROUND);
+        }
+
+        void setOn(boolean b) {
+            on = b;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas cv) {
+            int w = getWidth(), h = getHeight();
+            float u = Math.min(w, h) / 24f;
+            p.setColor(on ? Ui.ACCENT : 0xFF9A9AA0);
+            p.setStrokeWidth(1.9f * u);
+            cv.save();
+            cv.translate(w / 2f - 12 * u, h / 2f - 12 * u);
+            Path pa = new Path();
+            if (type == 0) {                       // 首页：房子
+                pa.moveTo(3 * u, 10 * u);
+                pa.lineTo(12 * u, 3 * u);
+                pa.lineTo(21 * u, 10 * u);
+                pa.lineTo(21 * u, 20 * u);
+                pa.lineTo(3 * u, 20 * u);
+                pa.close();
+                cv.drawPath(pa, p);
+            } else if (type == 1) {                // 发现：菱形
+                pa.moveTo(12 * u, 2.5f * u);
+                pa.lineTo(21.5f * u, 12 * u);
+                pa.lineTo(12 * u, 21.5f * u);
+                pa.lineTo(2.5f * u, 12 * u);
+                pa.close();
+                cv.drawPath(pa, p);
+                p.setStyle(Paint.Style.FILL);
+                p.setAlpha(on ? 255 : 90);
+                cv.drawCircle(12 * u, 12 * u, 2.6f * u, p);
+                p.setStyle(Paint.Style.STROKE);
+                p.setAlpha(255);
+            } else if (type == 2) {                // 看啥片：点赞
+                pa.moveTo(4 * u, 10 * u);
+                pa.lineTo(8 * u, 10 * u);
+                pa.lineTo(8 * u, 21 * u);
+                pa.lineTo(4 * u, 21 * u);
+                pa.close();
+                cv.drawPath(pa, p);
+                Path pb = new Path();
+                pb.moveTo(10 * u, 10 * u);
+                pb.lineTo(13 * u, 3 * u);
+                pb.quadTo(15.5f * u, 4 * u, 15.5f * u, 7 * u);
+                pb.lineTo(15.5f * u, 9 * u);
+                pb.lineTo(20 * u, 9 * u);
+                pb.lineTo(20 * u, 18 * u);
+                pb.lineTo(15.5f * u, 21 * u);
+                pb.lineTo(10 * u, 21 * u);
+                pb.close();
+                cv.drawPath(pb, p);
+            } else {                               // 我的：人
+                cv.drawCircle(12 * u, 8 * u, 4 * u, p);
+                RectF r = new RectF(4 * u, 15 * u, 20 * u, 27 * u);
+                cv.drawArc(r, 180, 180, false, p);
+            }
+            cv.restore();
+        }
+    }
+
+    // ===================== 页面骨架 =====================
+
+    private void buildHomeView() {
+        homeScroll = new ScrollView(this);
+        homeScroll.setVerticalScrollBarEnabled(false);
+        homeCol = new LinearLayout(this);
+        homeCol.setOrientation(LinearLayout.VERTICAL);
+        homeCol.setPadding(0, 0, 0, Ui.dp(this, 18));
+        homeScroll.addView(homeCol, new ScrollView.LayoutParams(-1, -2));
+        homeScroll.setOnScrollChangeListener((v, sx, sy, osx, osy) -> maybeMore());
+        contentBox.addView(homeScroll, new FrameLayout.LayoutParams(-1, -1));
+    }
+
+    private void buildDiscView() {
+        ScrollView sv = new ScrollView(this);
+        sv.setVerticalScrollBarEnabled(false);
+        discCol = new LinearLayout(this);
+        discCol.setOrientation(LinearLayout.VERTICAL);
+        sv.setOnScrollChangeListener((v, sx, sy, osx, osy) -> maybeMore());
+        discScroll = sv;
+        sv.addView(discCol, new ScrollView.LayoutParams(-1, -2));
+        contentBox.addView(sv, new FrameLayout.LayoutParams(-1, -1));
+        renderDisc();
+    }
+
+    private void buildFeedView() {
+        ScrollView sv = new ScrollView(this);
+        sv.setVerticalScrollBarEnabled(false);
+        feedCol = new LinearLayout(this);
+        feedCol.setOrientation(LinearLayout.VERTICAL);
+        sv.setOnScrollChangeListener((v, sx, sy, osx, osy) -> maybeMore());
+        feedScroll = sv;
+        sv.addView(feedCol, new ScrollView.LayoutParams(-1, -2));
+        contentBox.addView(sv, new FrameLayout.LayoutParams(-1, -1));
+        renderFeed();
+    }
+
+    private void buildMineView() {
+        ScrollView sv = new ScrollView(this);
+        sv.setVerticalScrollBarEnabled(false);
+        mineCol = new LinearLayout(this);
+        mineCol.setOrientation(LinearLayout.VERTICAL);
+        sv.addView(mineCol, new ScrollView.LayoutParams(-1, -2));
+        contentBox.addView(sv, new FrameLayout.LayoutParams(-1, -1));
+        renderMine();
+    }
+
+    private void setPage(int p) {
+        page = p;
+        if (subScroll != null && p != 0) subScroll.setVisibility(View.GONE);
+        for (int i = 0; i < 4; i++) {
+            contentBox.getChildAt(i).setVisibility(i == p ? View.VISIBLE : View.GONE);
+            navIco[i].setOn(i == p);
+            navLabel[i].setTextColor(i == p ? Ui.ACCENT : Ui.SUB);
+        }
+        tabScroll.setVisibility(p == 0 ? View.VISIBLE : View.GONE);
+        if (p == 0) {
+            renderSub();
+            renderHome();
+            syncTabStyle();
+        } else {
+            stopHero();
+            if (p == 1) renderDisc();
+            if (p == 2) renderFeed();
+            if (p == 3) renderMine();
+        }
+    }
+
+    /** 左右滑动切顶部分类：dir=1 下一类，-1 上一类。 */
+    private void switchTop(int dir) {
+        int n = Site.TOP_TABS.length;
+        int t = topTab + dir;
+        if (t < 0 || t >= n) return;
+        topTab = t;
+        subIdx = 0;
+        renderSub();
+        renderHome();
+        syncTabStyle();
+        scrollTabIntoView(t);
+    }
+
+    /** 顶部 tab 条滚到当前项（布局还没量完时先 post，否则 getLeft() 全是 0 不会滚）。 */
+    private void scrollTabIntoView(int t) {
+        if (tabScroll == null || t < 0 || t >= tabLabels.length) return;
+        final int tt = t;
+        tabScroll.post(() -> {
+            TextView v = tabLabels[tt];
+            if (v == null) return;
+            tabScroll.smoothScrollTo(Math.max(0, v.getLeft() - Ui.dp(this, 60)), 0);
+        });
+    }
+
+    private void syncTabStyle() {
+        for (int i = 0; i < tabLabels.length; i++) {
+            if (tabLabels[i] == null) continue;
+            boolean on = i == topTab;
+            tabLabels[i].setTextColor(on ? Ui.ACCENT : 0xFFB6B6BC);
+            tabLabels[i].setTypeface(Typeface.create(Typeface.DEFAULT, on ? Typeface.BOLD : Typeface.NORMAL));
+        }
+    }
+
+    // ===================== 数据 =====================
+
+    private List<Site.Item> cached(String path) {
+        synchronized (cache) {
+            return cache.get(path);
+        }
+    }
+
+    private void load(final String path, final Loader cb) {
+        load(path, cb, false);
+    }
+
+    private void load(final String path, final Loader cb, final boolean force) {
+        List<Site.Item> mem = cached(path);
+        if (mem != null) {
+            cb.done(mem);
+            return;
+        }
+        // 先用装机自带/上次的快照秒出画面，网络结果回来再刷新（站点会限流，不能干等）
+        List<Site.Item> snap = Cache.read(path);
+        boolean haveSnap = snap != null && !snap.isEmpty();
+        if (haveSnap) cb.done(snap);
+        if (haveSnap && !force && Cache.fresh(path)) {
+            synchronized (cache) {
+                cache.put(path, snap);
+            }
+            return;
+        }
+        final boolean seeded = haveSnap;
+        final int my = ++seq;
+        pool.execute(() -> {
+            List<Site.Item> r = null;
+            boolean limited = false;
+            try {
+                r = Site.list(path);
+                Cache.write(path, r);
+            } catch (Throwable t) {
+                limited = String.valueOf(t.getMessage()).contains("限流");
+            }
+            if (my < seq - 2) return;
+            if (r == null || r.isEmpty()) {
+                if (limited && !seeded) ui.post(this::showLimited);
+                return;
+            }
+            synchronized (cache) {
+                cache.put(path, r);
+            }
+            final List<Site.Item> fr = r;
+            final boolean fl = limited;
+            ui.post(() -> {
+                cb.done(fr);
+                if (fl) showLimited();
+                else if (limitTip != null && limitTip.getVisibility() == View.VISIBLE) clearLimitTip();
+            });
+        });
+    }
+
+    private void showLimited() {
+        if (limitTip == null) return;
+        limitTip.setVisibility(View.VISIBLE);
+        limitTip.setText("站点暂时限流，正在自动重试…");
+        if (limitRetry != null) ui.removeCallbacks(limitRetry);
+        if (limitTries >= 8) {
+            limitTip.setText("站点暂时限流，稍后点一下刷新");
+            limitTip.setOnClickListener(v -> retryNow());
+            return;
+        }
+        limitRetry = () -> {
+            limitTries++;
+            retryNow();
+        };
+        ui.postDelayed(limitRetry, 20000);
+    }
+
+    private void retryNow() {
+        synchronized (cache) {
+            cache.clear();
+        }
+        if (topTab >= 0 && topTab < Site.TOP_TABS.length) cache.remove(Site.TOP_TABS[topTab][1]);
+        if (limitTip != null) limitTip.setVisibility(View.GONE);
+        seq++;
+        if (page == 0) renderHome();
+        else if (page == 1) renderDisc();
+        else if (page == 2) renderFeed();
+    }
+
+    private void clearLimitTip() {
+        limitTries = 0;
+        if (limitRetry != null) ui.removeCallbacks(limitRetry);
+        if (limitTip != null) {
+            limitTip.setOnClickListener(null);
+            limitTip.setVisibility(View.GONE);
+        }
+    }
+
+    private interface Loader {
+        void done(List<Site.Item> items);
+    }
+
+    /** 一屏数据 + 继续往下拼的状态（站点不给分页，只能换同题材的源接着拼）。 */
+    private interface Cond {
+        boolean ok();
+    }
+
+    private static final class Feed {
+        static final int MAX_ITEMS = 1200;   // 单页最多堆这么多，防止无限滑
+        static final int MAX_PAGES = 10;     // 每个专题最多翻 10 页（一页 48 条）
+        LinearLayout box;
+        TextView count;
+        TextView foot;
+        ScrollView scroll;
+        java.util.ArrayList<String> chain = new java.util.ArrayList<>();
+        java.util.Set<String> used = new java.util.HashSet<>();
+        String[] pool = new String[0];
+        int poolIdx = 0;
+        int cols = 3;
+        int idx = 0;
+        int seen = 0;
+        int lastSize = 0;
+        boolean loading = false;
+        java.util.Set<String> ids = new java.util.HashSet<>();
+        Cond valid;
+    }
+
+    private void mountFeed(LinearLayout holder, ScrollView sc, String title, String[] chain,
+                           String[] deep, int cols, Cond valid) {
+        final Feed f = new Feed();
+        String[] base = chain == null || chain.length == 0 ? new String[]{"/label/new.html"} : chain;
+        for (String p : base) {
+            if (f.used.add(p)) f.chain.add(p);
+        }
+        f.pool = deep == null ? new String[0] : deep;
+        f.cols = cols;
+        f.scroll = sc;
+        f.valid = valid;
+        f.box = new LinearLayout(this);
+        f.box.setOrientation(LinearLayout.VERTICAL);
+
+        holder.removeAllViews();
+        if (title != null) {
+            LinearLayout hr = new LinearLayout(this);
+            hr.setOrientation(LinearLayout.HORIZONTAL);
+            hr.setGravity(Gravity.CENTER_VERTICAL);
+            hr.setPadding(Ui.dp(this, 14), Ui.dp(this, 16), Ui.dp(this, 14), Ui.dp(this, 10));
+            hr.addView(Ui.label(this, title, 20, Ui.TEXT, true), new LinearLayout.LayoutParams(0, -2, 1));
+            f.count = Ui.label(this, "", 12, Ui.DIM, false);
+            hr.addView(f.count);
+            holder.addView(hr);
+        }
+        holder.addView(f.box);
+        f.foot = Ui.label(this, "", 12, Ui.DIM, false);
+        f.foot.setGravity(Gravity.CENTER);
+        f.foot.setPadding(0, Ui.dp(this, 12), 0, Ui.dp(this, 18));
+        holder.addView(f.foot);
+        feed = f;
+        appendChunk(f, true);
+    }
+
+    private void appendChunk(final Feed f, final boolean first) {
+        if (f == null || f.loading) return;
+        if (f.seen >= Feed.MAX_ITEMS) {
+            if (f.foot != null) f.foot.setText("没有更多了");
+            return;
+        }
+        if (f.idx >= f.chain.size() && !grow(f)) {
+            if (f.foot != null) f.foot.setText("没有更多了");
+            return;
+        }
+        if (f.idx >= f.chain.size()) return;
+        final int expect = f.idx;
+        final String path = f.chain.get(expect);
+        f.loading = true;
+        if (f.foot != null) f.foot.setText("正在加载…");
+        if (first) {
+            load(path, items -> land(f, expect, items));
+            return;
+        }
+        pool.execute(() -> {
+            try {
+                Thread.sleep(400);            // 连续换源时歇一下，别触发站点限速
+            } catch (InterruptedException ignore) {
+            }
+            List<Site.Item> r;
+            try {
+                r = Site.list(path);
+                Cache.write(path, r);
+            } catch (Throwable t) {
+                r = Cache.read(path);
+                if (r == null) r = new ArrayList<Site.Item>();
+            }
+            final List<Site.Item> fr = r;
+            ui.post(() -> land(f, expect, fr));
+        });
+    }
+
+    /**
+     * 数据链走完以后继续往下接：先把还能翻页的专题翻到下一页（满页才翻，尾页就停），
+     * 再从这个频道的后备专题队列里按顺序补，补完才是真的没有了。
+     */
+    private boolean grow(Feed f) {
+        int last = f.chain.size() - 1;
+        if (last >= 0) {
+            String path = f.chain.get(last);
+            int pg = Site.topicPageNo(path);
+            if (pg >= 1 && pg < Feed.MAX_PAGES && f.lastSize >= 40) {
+                String next = Site.topicPage(path, pg + 1);
+                if (next != null && f.used.add(next)) {
+                    f.chain.add(next);
+                    return true;
+                }
+            }
+        }
+        while (f.poolIdx < f.pool.length) {
+            String p = f.pool[f.poolIdx++];
+            if (f.used.add(p)) {
+                f.chain.add(p);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 后面还有没有内容：够数、没到底，或者还能续链。 */
+    private boolean hasMore(Feed f) {
+        if (f.seen >= Feed.MAX_ITEMS) return false;
+        if (f.idx < f.chain.size()) return true;
+        int last = f.chain.size() - 1;
+        if (last >= 0) {
+            int pg = Site.topicPageNo(f.chain.get(last));
+            if (pg >= 1 && pg < Feed.MAX_PAGES && f.lastSize >= 40) return true;
+        }
+        return f.poolIdx < f.pool.length;
+    }
+
+    private void land(Feed f, int expect, List<Site.Item> items) {
+        if (f == null || f.idx != expect) return;
+        f.loading = false;
+        List<Site.Item> fresh = new ArrayList<>();
+        for (Site.Item it : items) {
+            if (it.id == null || f.ids.add(it.id)) fresh.add(it);
+        }
+        if (!fresh.isEmpty()) {
+            f.box.addView(f.cols == 0 ? feedGrid(fresh) : grid(fresh, f.cols));
+            f.seen += fresh.size();
+            if (f.count != null) f.count.setText(f.seen + " 部");
+        }
+        f.lastSize = fresh.size();
+        f.idx = expect + 1;
+        if (f.foot != null) f.foot.setText(hasMore(f) ? "继续上滑加载更多" : "没有更多了");
+    }
+
+    private void maybeMore() {
+        final Feed f = feed;
+        if (f == null || f.loading || f.scroll == null) return;
+        if (f.valid != null && !f.valid.ok()) return;
+        View child = f.scroll.getChildAt(0);
+        if (child == null || child.getHeight() == 0) return;
+        int bottom = f.scroll.getScrollY() + f.scroll.getHeight();
+        if (bottom >= child.getHeight() - Ui.dp(this, 420)) appendChunk(f, false);
+    }
+
+    // ===================== 首页 =====================
+
+    /** 分类页二级细分条：全部 + 该频道的类型/地区/年份维度。 */
+    private void renderSub() {
+        if (subRow == null || subScroll == null) return;
+        subRow.removeAllViews();
+        String name = (topTab >= 0 && topTab < Site.TOP_TABS.length) ? Site.TOP_TABS[topTab][0] : "";
+        String[][] subs = Site.subTabs(name);
+        if (page != 0 || subs == null || subs.length == 0) {
+            subScroll.setVisibility(View.GONE);
+            return;
+        }
+        subScroll.setVisibility(View.VISIBLE);
+        final int total = subs.length + 1;
+        if (subIdx >= total) subIdx = 0;
+        for (int i = 0; i < total; i++) {
+            final int idx = i;
+            String text = i == 0 ? "全部" : subs[i - 1][0];
+            boolean on = subIdx == i;
+            TextView chip = Ui.label(this, text, 13, on ? 0xFF141418 : 0xFFB6B6BC, on);
+            chip.setGravity(Gravity.CENTER);
+            Ui.padding(chip, this, 13, 6, 13, 6);
+            chip.setBackground(Ui.round(this, on ? 0xFFF2622E : 0xFF1B1B1F, 14));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-2, -2);
+            clp.rightMargin = Ui.dp(this, 8);
+            chip.setOnClickListener(v -> {
+                if (subIdx == idx) return;
+                subIdx = idx;
+                renderSub();
+                renderHome();
+            });
+            subRow.addView(chip, clp);
+        }
+        if (subIdx > 0) subScroll.post(() -> subScroll.smoothScrollTo(
+                Math.max(0, subRow.getChildAt(subIdx).getLeft() - Ui.dp(this, 60)), 0));
+        else subScroll.post(() -> subScroll.scrollTo(0, 0));
+    }
+
+    /** 每次渲染首页都让顶部 tab 条回到当前项，避免出现"内容在 Netflix、tab 条却停在电影"的错位。 */
+    private void renderHome() {
+        scrollTabIntoView(topTab);
+        homeCol.removeAllViews();
+        stopHero();
+        if (topTab == 0) {
+            renderHomeFeed();
+            return;
+        }
+        final String name = Site.TOP_TABS[topTab][0];
+        final int tabNow = topTab;
+        final int subNow = subIdx;
+        if (homeScroll != null) homeScroll.post(() -> homeScroll.scrollTo(0, 0));
+        final LinearLayout holder = new LinearLayout(this);
+        holder.setOrientation(LinearLayout.VERTICAL);
+        homeCol.addView(holder);
+        String[][] subs = Site.subTabs(name);
+        String title = name;
+        String[] chain = Site.chainDynamic(name);
+        String[] deep = Site.deepPool(name);
+        if (subs != null && subIdx > 0 && subIdx <= subs.length) {
+            title = name + " · " + subs[subIdx - 1][0];
+            chain = new String[]{subs[subIdx - 1][1]};
+            deep = new String[0];   // 细分只在本专题里翻页，不串别的题材
+        }
+        mountFeed(holder, homeScroll, title, chain, deep, 3,
+                () -> page == 0 && topTab == tabNow && subIdx == subNow);
+    }
+
+    private int indexOf(String name) {
+        for (int i = 0; i < Site.TOP_TABS.length; i++) if (Site.TOP_TABS[i][0].equals(name)) return i;
+        return -1;
+    }
+
+    /** 首页「推荐」：轮播 + 三个横排分段。 */
+    private void renderHomeFeed() {
+        final LinearLayout holder = new LinearLayout(this);
+        holder.setOrientation(LinearLayout.VERTICAL);
+        homeCol.addView(holder);
+        loading(holder);
+        load("/label/new.html", fresh -> {
+            if (page != 0 || topTab != 0) return;
+            holder.removeAllViews();
+            holder.addView(hero(fresh));
+            holder.addView(sectionHead("每日推荐", () -> openBoard("每日推荐", fresh)));
+            holder.addView(hScroll(fresh));
+            topicRowsBox = new LinearLayout(this);
+            topicRowsBox.setOrientation(LinearLayout.VERTICAL);
+            holder.addView(topicRowsBox);
+            addTopicRows(topicRowsBox);
+            load("/channel/1.html", movie -> {
+                if (page != 0 || topTab != 0) return;
+                holder.addView(sectionHead("本周热播", () -> openBoard("本周热播", movie)));
+                holder.addView(hScroll(movie));
+                load("/channel/2.html", tv -> {
+                    if (page != 0 || topTab != 0) return;
+                    holder.addView(sectionHead("高分剧集", () -> openBoard("高分剧集", tv)));
+                    holder.addView(hScroll(tv));
+                });
+            });
+        });
+    }
+
+    /**
+     * 专题横排：先按固定顺序把空槽位挂上去，再各自并发拉数据填进去，
+     * 这样首屏不会因为等 6 个专题页串行加载而白屏，行序也不会乱。
+     */
+    private LinearLayout topicRowsBox;
+
+    /** 专题索引预热完成后，把兜底那几行换成官网当前的专题。 */
+    private void refreshTopicRows() {
+        if (topicRowsBox == null || page != 0 || topTab != 0) return;
+        if (Site.homeTopicRows() == Site.HOME_TOPICS) return; // 还是兜底就没必要重画
+        topicRowsBox.removeAllViews();
+        addTopicRows(topicRowsBox);
+    }
+
+    private void addTopicRows(final LinearLayout holder) {
+        for (final String[] t : Site.homeTopicRows()) {
+            final String name = t[0];
+            final LinearLayout slot = new LinearLayout(this);
+            slot.setOrientation(LinearLayout.VERTICAL);
+            slot.setVisibility(View.GONE);
+            holder.addView(slot);
+            load(t[1], list -> {
+                if (page != 0 || topTab != 0) return;
+                if (list == null || list.isEmpty()) { slot.setVisibility(View.GONE); return; }
+                slot.removeAllViews();
+                slot.addView(sectionHead(name, () -> openBoard(name, list)));
+                slot.addView(hScroll(list));
+                slot.setVisibility(View.VISIBLE);
+            });
+        }
+    }
+
+    private View loading(LinearLayout parent) {
+        TextView t = Ui.label(this, "加载中…", 13, Ui.DIM, false);
+        t.setGravity(Gravity.CENTER);
+        t.setPadding(0, Ui.dp(this, 48), 0, Ui.dp(this, 48));
+        parent.addView(t);
+        return t;
+    }
+
+    /** 顶部大图轮播：原 App 这里放广告，我们用站内最新更新做推荐位。 */
+    private View hero(List<Site.Item> items) {
+        FrameLayout box = new FrameLayout(this);
+        box.setLayoutParams(new LinearLayout.LayoutParams(-1, Ui.dp(this, 196)));
+
+        if (items.isEmpty()) {
+            box.setBackgroundColor(Ui.CARD);
+            return box;
+        }
+        final List<Site.Item> slide = new ArrayList<>();
+        for (int i = 0; i < items.size() && slide.size() < 5; i++) slide.add(items.get(i));
+
+        final ImageView iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        box.addView(iv, new FrameLayout.LayoutParams(-1, -1));
+
+        View scrim = new View(this);
+        GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP,
+                new int[]{0xFF000000, 0xCC000000, 0x00000000});
+        scrim.setBackground(g);
+        box.addView(scrim, new FrameLayout.LayoutParams(-1, -1));
+
+        final TextView title = Ui.label(this, "", 18, Ui.TEXT, true);
+        title.setMaxLines(2);
+        title.setShadowLayer(8f, 0, 2f, 0xCC000000);
+        FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(-1, -2);
+        tlp.leftMargin = Ui.dp(this, 14);
+        tlp.rightMargin = Ui.dp(this, 14);
+        tlp.bottomMargin = Ui.dp(this, 40);
+        tlp.gravity = Gravity.BOTTOM;
+        box.addView(title, tlp);
+
+        final TextView sub = Ui.label(this, "", 11, 0xFFB9B9BE, false);
+        FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(-2, -2);
+        slp.leftMargin = Ui.dp(this, 14);
+        slp.bottomMargin = Ui.dp(this, 24);
+        slp.gravity = Gravity.BOTTOM;
+        box.addView(sub, slp);
+
+        final LinearLayout dots = new LinearLayout(this);
+        dots.setOrientation(LinearLayout.HORIZONTAL);
+        dots.setGravity(Gravity.CENTER);
+        FrameLayout.LayoutParams dlp = new FrameLayout.LayoutParams(-1, -2);
+        dlp.bottomMargin = Ui.dp(this, 10);
+        dlp.gravity = Gravity.BOTTOM;
+        box.addView(dots, dlp);
+        final List<View> dotViews = new ArrayList<>();
+        for (int i = 0; i < slide.size(); i++) {
+            View d = new View(this);
+            LinearLayout.LayoutParams pl = new LinearLayout.LayoutParams(Ui.dp(this, i == 0 ? 6 : 5), Ui.dp(this, i == 0 ? 6 : 5));
+            pl.leftMargin = Ui.dp(this, 3);
+            pl.rightMargin = Ui.dp(this, 3);
+            d.setBackground(Ui.round(this, i == 0 ? Ui.TEXT : 0x66FFFFFF, 3));
+            dotViews.add(d);
+            dots.addView(d, pl);
+        }
+
+        final int[] cur = {0};
+        final Runnable show = () -> {
+            Site.Item it = slide.get(cur[0]);
+            Covers.loadWide(HomeActivity.this, iv, it.poster, it.title, it.sub);
+            title.setText(it.title);
+            sub.setText(empty(it.sub) ? "汇声 · 正在热播" : it.sub);
+            for (int i = 0; i < dotViews.size(); i++) {
+                ViewGroup.LayoutParams lp = dotViews.get(i).getLayoutParams();
+                int s = Ui.dp(HomeActivity.this, i == cur[0] ? 6 : 5);
+                lp.width = s;
+                lp.height = s;
+                dotViews.get(i).setLayoutParams(lp);
+                dotViews.get(i).setBackground(Ui.round(HomeActivity.this, i == cur[0] ? Ui.TEXT : 0x66FFFFFF, 3));
+            }
+            box.setTag(it);
+        };
+        show.run();
+
+        heroTick = () -> {
+            if (page != 0 || topTab != 0) return;
+            cur[0] = (cur[0] + 1) % slide.size();
+            show.run();
+            ui.postDelayed(heroTick, 4500);
+        };
+        // 手指按住暂停自动翻页，松手重新计时
+        final Runnable arm = () -> {
+            if (heroTick == null) return;
+            ui.removeCallbacks(heroTick);
+            ui.postDelayed(heroTick, 4500);
+        };
+        final float[] downX = {0f};
+        final float[] downY = {0f};
+        final boolean[] drag = {false};
+        final int slop = Ui.dp(this, 8);
+        final int thr = Ui.dp(this, 56);
+        box.setOnTouchListener((v, e) -> {
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downX[0] = e.getX();
+                    downY[0] = e.getY();
+                    drag[0] = false;
+                    if (heroTick != null) ui.removeCallbacks(heroTick);
+                    // 先占住横向手势，免得外层 SwipeBox 把滑动当成「切顶部分类」
+                    if (box.getParent() != null) box.getParent().requestDisallowInterceptTouchEvent(true);
+                    return true;
+                case MotionEvent.ACTION_MOVE: {
+                    float dx = e.getX() - downX[0];
+                    float dy = e.getY() - downY[0];
+                    if (!drag[0] && Math.abs(dy) > slop && Math.abs(dy) > Math.abs(dx)) {
+                        // 竖滑：交还给外层 ScrollView 翻页
+                        if (box.getParent() != null) box.getParent().requestDisallowInterceptTouchEvent(false);
+                        return false;
+                    }
+                    if (!drag[0] && Math.abs(dx) > slop && Math.abs(dx) > Math.abs(dy)) {
+                        drag[0] = true;
+                        iv.setAlpha(0.62f);
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_UP: {
+                    float dx = e.getX() - downX[0];
+                    iv.setAlpha(1f);
+                    if (drag[0] && Math.abs(dx) > thr) {
+                        int n = slide.size();
+                        cur[0] = dx < 0 ? (cur[0] + 1) % n : (cur[0] - 1 + n) % n;
+                        show.run();
+                    } else if (!drag[0]) {
+                        Object t = box.getTag();
+                        if (t instanceof Site.Item) open((Site.Item) t);
+                    }
+                    if (box.getParent() != null) box.getParent().requestDisallowInterceptTouchEvent(false);
+                    arm.run();
+                    return true;
+                }
+                case MotionEvent.ACTION_CANCEL:
+                    drag[0] = false;
+                    iv.setAlpha(1f);
+                    if (box.getParent() != null) box.getParent().requestDisallowInterceptTouchEvent(false);
+                    arm.run();
+                    return true;
+                default:
+                    return false;
+            }
+        });
+        ui.postDelayed(heroTick, 4500);
+        return box;
+    }
+
+    private void stopHero() {
+        if (heroTick != null) {
+            ui.removeCallbacks(heroTick);
+            heroTick = null;
+        }
+    }
+
+    private View sectionHead(String text, Runnable more) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(Ui.dp(this, 14), Ui.dp(this, 16), Ui.dp(this, 14), Ui.dp(this, 10));
+        TextView t = Ui.label(this, text, 17, Ui.TEXT, true);
+        row.addView(t, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView m = Ui.label(this, "更多 ›", 12, Ui.DIM, false);
+        m.setOnClickListener(v -> more.run());
+        row.addView(m);
+        return row;
+    }
+
+    private View hScroll(List<Site.Item> items) {
+        HorizontalScrollView hs = new HorizontalScrollView(this);
+        hs.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(Ui.dp(this, 14), 0, Ui.dp(this, 6), 0);
+        for (Site.Item it : items) row.addView(smallCard(it));
+        hs.addView(row, new HorizontalScrollView.LayoutParams(-2, -2));
+        return hs;
+    }
+
+    private View smallCard(Site.Item it) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(Ui.dp(this, 104), -2);
+        lp.rightMargin = Ui.dp(this, 8);
+        c.setLayoutParams(lp);
+
+        ImageView iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        c.addView(iv, new LinearLayout.LayoutParams(Ui.dp(this, 104), Ui.dp(this, 148)));
+        Covers.load(this, iv, it.id, it.poster, it.title, it.sub);
+
+        TextView t = Ui.label(this, it.title, 12, Ui.TEXT, false);
+        t.setMaxLines(1);
+        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-1, -2);
+        tlp.topMargin = Ui.dp(this, 6);
+        c.addView(t, tlp);
+
+        TextView s = Ui.label(this, it.sub, 10, Ui.DIM, false);
+        s.setMaxLines(1);
+        c.addView(s);
+
+        c.setOnClickListener(v -> open(it));
+        return c;
+    }
+
+    private View head(String name, int count) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(Ui.dp(this, 14), Ui.dp(this, 16), Ui.dp(this, 14), Ui.dp(this, 10));
+        row.addView(Ui.label(this, name, 20, Ui.TEXT, true), new LinearLayout.LayoutParams(0, -2, 1));
+        row.addView(Ui.label(this, count + " 部", 12, Ui.DIM, false));
+        return row;
+    }
+
+    private View grid(List<Site.Item> items, int cols) {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(Ui.dp(this, 14), 0, Ui.dp(this, 14), Ui.dp(this, 8));
+        int gap = Ui.dp(this, 8);
+        int w = (getResources().getDisplayMetrics().widthPixels - Ui.dp(this, 28) - gap * (cols - 1)) / cols;
+        LinearLayout row = null;
+        for (int i = 0; i < items.size(); i++) {
+            if (i % cols == 0) {
+                row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+                rlp.bottomMargin = Ui.dp(this, 12);
+                col.addView(row, rlp);
+            }
+            View card = gridCard(items.get(i), w);
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(w, -2);
+            if (i % cols != cols - 1) clp.rightMargin = gap;
+            row.addView(card, clp);
+        }
+        return col;
+    }
+
+    private View gridCard(Site.Item it, int w) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        ImageView iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        c.addView(iv, new LinearLayout.LayoutParams(w, (int) (w * 1.42f)));
+        Covers.load(this, iv, it.id, it.poster, it.title, it.sub);
+
+        TextView t = Ui.label(this, it.title, 12, Ui.TEXT, false);
+        t.setMaxLines(1);
+        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-1, -2);
+        tlp.topMargin = Ui.dp(this, 5);
+        c.addView(t, tlp);
+        TextView s = Ui.label(this, it.sub, 10, Ui.DIM, false);
+        s.setMaxLines(1);
+        c.addView(s);
+        c.setOnClickListener(v -> open(it));
+        return c;
+    }
+
+    // ===================== 发现 =====================
+
+    private void renderDisc() {
+        if (discCol == null) return;
+        discCol.removeAllViews();
+
+        FrameLayout head = new FrameLayout(this);
+        head.setBackground(gradientBox());
+        discCol.addView(head, new LinearLayout.LayoutParams(-1, Ui.dp(this, 132)));
+
+        LinearLayout pills = new LinearLayout(this);
+        pills.setOrientation(LinearLayout.HORIZONTAL);
+        pills.setGravity(Gravity.CENTER_VERTICAL);
+        pills.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 10), Ui.dp(this, 10));
+        FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(-1, -2);
+        plp.gravity = Gravity.BOTTOM;
+        head.addView(pills, plp);
+
+        String[] names = {"上映表", "Netflix", "专题", "排行榜"};
+        for (int i = 0; i < names.length; i++) {
+            final int idx = i;
+            TextView t = Ui.label(this, names[i], 15, idx == discTab ? Ui.TEXT : 0xFFD0D0D6, idx == discTab);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
+            t.setGravity(Gravity.CENTER);
+            if (idx == discTab) t.setBackground(Ui.round(this, 0x33000000, 14));
+            t.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
+            t.setOnClickListener(v -> {
+                discTab = idx;
+                renderDisc();
+            });
+            pills.addView(t, lp);
+        }
+
+        final LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        discCol.addView(body, new LinearLayout.LayoutParams(-1, -2));
+        loading(body);
+        if (discScroll != null) discScroll.post(() -> discScroll.scrollTo(0, 0));
+
+        if (discTab == 2) {                       // 专题
+            pool.execute(() -> {
+                List<Site.Item> tops;
+                try {
+                    tops = Site.topics();
+                } catch (Throwable t) {
+                    tops = new ArrayList<Site.Item>();
+                }
+                final List<Site.Item> ft = tops;
+                ui.post(() -> {
+                    if (page != 1 || discTab != 2) return;
+                    body.removeAllViews();
+                    body.addView(head("推荐专题", ft.size()));
+                    for (Site.Item it : ft) body.addView(topicRow(it));
+                });
+            });
+            return;
+        }
+        if (discTab == 3) {                       // 排行榜
+            pool.execute(() -> {
+                List<Site.Rank> rs;
+                try {
+                    rs = Site.ranks();
+                } catch (Throwable t) {
+                    rs = new ArrayList<Site.Rank>();
+                }
+                final List<Site.Rank> fr = rs;
+                ui.post(() -> {
+                    if (page != 1 || discTab != 3) return;
+                    body.removeAllViews();
+                    for (Site.Rank r : fr) {
+                        body.addView(groupTitle(r.title));
+                        for (int i = 0; i < r.rows.size(); i++) body.addView(rankRow(i + 1, r.rows.get(i)));
+                    }
+                });
+            });
+            return;
+        }
+        final int wantTab = discTab;
+        final String path = discTab == 0 ? Site.DISCOVER_UPCOMING : Site.DISCOVER_NETFLIX;
+        final String name = discTab == 0 ? "上映表 · 2026 院线" : "Netflix";
+        mountFeed(body, discScroll, name, Site.chainDynamic(discTab == 0 ? "电影" : "Netflix"),
+                Site.deepPool(discTab == 0 ? "电影" : "Netflix"), 2,
+                () -> page == 1 && discTab == wantTab);
+    }
+
+    private GradientDrawable gradientBox() {
+        return new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{0xFF3A0E16, 0xFF12060A, 0xFF08080A});
+    }
+
+    private View groupTitle(String t) {
+        TextView v = Ui.label(this, t, 16, Ui.TEXT, true);
+        v.setPadding(Ui.dp(this, 14), Ui.dp(this, 14), Ui.dp(this, 14), Ui.dp(this, 6));
+        return v;
+    }
+
+    private View topicRow(final Site.Item it) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(Ui.dp(this, 14), Ui.dp(this, 12), Ui.dp(this, 14), Ui.dp(this, 12));
+        row.addView(Ui.label(this, it.title, 15, Ui.TEXT, false), new LinearLayout.LayoutParams(0, -2, 1));
+        row.addView(Ui.label(this, "›", 15, Ui.DIM, false));
+        row.setOnClickListener(v -> openBoard(it.title, Site.topicPath(it.id)));
+        return row;
+    }
+
+    private View rankRow(int no, Site.Item it) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 14), Ui.dp(this, 10));
+        TextView n = Ui.label(this, no <= 3 ? String.valueOf(no) : "", 15, Ui.ACCENT, true);
+        n.setMinWidth(Ui.dp(this, 26));
+        row.addView(n);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.addView(Ui.label(this, it.title, 14, Ui.TEXT, false));
+        if (!empty(it.sub)) col.addView(Ui.label(this, it.sub, 11, Ui.DIM, false));
+        row.addView(col, new LinearLayout.LayoutParams(0, -2, 1));
+        row.setOnClickListener(v -> open(it));
+        return row;
+    }
+
+    private View wideRow(final Site.Item it, int badgeNo) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(Ui.dp(this, 14), Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 8));
+        ImageView iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        row.addView(iv, new LinearLayout.LayoutParams(Ui.dp(this, 66), Ui.dp(this, 94)));
+        Covers.load(this, iv, it.id, it.poster, it.title, it.sub);
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, -2, 1);
+        clp.leftMargin = Ui.dp(this, 12);
+        row.addView(col, clp);
+        TextView t = Ui.label(this, it.title, 15, Ui.TEXT, false);
+        t.setMaxLines(1);
+        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        col.addView(t);
+        TextView s = Ui.label(this, empty(it.sub) ? "汇声" : it.sub, 11, Ui.DIM, false);
+        s.setMaxLines(1);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-2, -2);
+        slp.topMargin = Ui.dp(this, 4);
+        col.addView(s, slp);
+        row.setOnClickListener(v -> open(it));
+        return row;
+    }
+
+    // ===================== 看啥片 =====================
+
+    private void renderFeed() {
+        if (feedCol == null) return;
+        feedCol.removeAllViews();
+        TextView t = Ui.label(this, "热门分类", 20, Ui.TEXT, true);
+        t.setPadding(Ui.dp(this, 14), Ui.dp(this, 16), Ui.dp(this, 14), Ui.dp(this, 8));
+        feedCol.addView(t);
+
+        String[] names = {"全部", "电影", "剧集", "动漫", "综艺", "短剧", "Netflix"};
+        String[] paths = {"/label/new.html", "/channel/1.html", "/channel/2.html", "/channel/3.html",
+                "/channel/4.html", "/channel/6.html", "/label/netflix.html"};
+        HorizontalScrollView hs = new HorizontalScrollView(this);
+        hs.setHorizontalScrollBarEnabled(false);
+        LinearLayout pills = new LinearLayout(this);
+        pills.setPadding(Ui.dp(this, 14), 0, Ui.dp(this, 6), Ui.dp(this, 6));
+        for (int i = 0; i < names.length; i++) {
+            final int idx = i;
+            final int sel = feedTab;
+            TextView p = Ui.label(this, names[i], 13, idx == sel ? Ui.TEXT : 0xFFC9C9CF, idx == sel);
+            p.setBackground(idx == sel ? Ui.round(this, Ui.ACCENT, 15) : Ui.round(this, 0xFF25252A, 15));
+            p.setPadding(Ui.dp(this, 14), Ui.dp(this, 6), Ui.dp(this, 14), Ui.dp(this, 6));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+            lp.rightMargin = Ui.dp(this, 8);
+            p.setOnClickListener(v -> {
+                feedTab = idx;
+                renderFeed();
+            });
+            pills.addView(p, lp);
+        }
+        hs.addView(pills, new HorizontalScrollView.LayoutParams(-2, -2));
+        LinearLayout.LayoutParams hsp = new LinearLayout.LayoutParams(-1, -2);
+        hsp.bottomMargin = Ui.dp(this, 10);
+        feedCol.addView(hs, hsp);
+
+        final LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        feedCol.addView(body);
+        loading(body);
+        if (feedScroll != null) feedScroll.post(() -> feedScroll.scrollTo(0, 0));
+        final int feedNow = Math.max(0, Math.min(paths.length - 1, feedTab));
+        String[] chain = Site.chainDynamic(names[feedNow]);
+        if (chain.length == 1) chain = new String[]{paths[feedNow]};
+        mountFeed(body, feedScroll, null, chain, Site.deepPool(names[feedNow]), 0,
+                () -> page == 2 && feedTab == feedNow);
+    }
+
+    private View feedGrid(List<Site.Item> items) {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(Ui.dp(this, 14), 0, Ui.dp(this, 14), Ui.dp(this, 10));
+        int gap = Ui.dp(this, 10);
+        int w = (getResources().getDisplayMetrics().widthPixels - Ui.dp(this, 28) - gap) / 2;
+        LinearLayout row = null;
+        for (int i = 0; i < items.size(); i++) {
+            if (i % 2 == 0) {
+                row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+                rlp.bottomMargin = Ui.dp(this, 16);
+                col.addView(row, rlp);
+            }
+            Site.Item it = items.get(i);
+            LinearLayout c = new LinearLayout(this);
+            c.setOrientation(LinearLayout.VERTICAL);
+            ImageView iv = new ImageView(this);
+            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            c.addView(iv, new LinearLayout.LayoutParams(w, (int) (w * 1.42f)));
+            Covers.load(this, iv, it.id, it.poster, it.title, it.sub);
+
+            TextView t = Ui.label(this, it.title, 13, Ui.TEXT, false);
+            t.setMaxLines(2);
+            t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-1, -2);
+            tlp.topMargin = Ui.dp(this, 6);
+            c.addView(t, tlp);
+
+            LinearLayout meta = new LinearLayout(this);
+            meta.setOrientation(LinearLayout.HORIZONTAL);
+            meta.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(-1, -2);
+            mlp.topMargin = Ui.dp(this, 4);
+            c.addView(meta, mlp);
+            ImageView dot = new ImageView(this);
+            dot.setImageResource(R.drawable.ic_play);
+            meta.addView(dot, new LinearLayout.LayoutParams(Ui.dp(this, 10), Ui.dp(this, 10)));
+            TextView m = Ui.label(this, "汇声  " + (empty(it.sub) ? "热播中" : it.sub), 10, Ui.DIM, false);
+            LinearLayout.LayoutParams mllp = new LinearLayout.LayoutParams(-2, -2);
+            mllp.leftMargin = Ui.dp(this, 4);
+            meta.addView(m, mllp);
+
+            c.setOnClickListener(v -> open(it));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(w, -2);
+            if (i % 2 == 0) clp.rightMargin = gap;
+            row.addView(c, clp);
+        }
+        return col;
+    }
+
+    // ===================== 我的 =====================
+
+    private void renderMine() {
+        if (mineCol == null) return;
+        mineCol.removeAllViews();
+
+        LinearLayout prof = new LinearLayout(this);
+        prof.setOrientation(LinearLayout.HORIZONTAL);
+        prof.setGravity(Gravity.CENTER_VERTICAL);
+        prof.setPadding(Ui.dp(this, 16), Ui.dp(this, 22), Ui.dp(this, 16), Ui.dp(this, 18));
+        Ico av = new Ico(this, 3);
+        av.setOn(true);
+        FrameLayout box = new FrameLayout(this);
+        box.setBackground(Ui.round(this, 0xFF23232A, 28));
+        box.addView(av, new FrameLayout.LayoutParams(-1, -1));
+        prof.addView(box, new LinearLayout.LayoutParams(Ui.dp(this, 56), Ui.dp(this, 56)));
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, -2, 1);
+        clp.leftMargin = Ui.dp(this, 14);
+        prof.addView(col, clp);
+        col.addView(Ui.label(this, "本机影库", 17, Ui.TEXT, true));
+        TextView s = Ui.label(this, "不需要注册，收藏和记录只存在本机", 11, Ui.DIM, false);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-2, -2);
+        slp.topMargin = Ui.dp(this, 4);
+        col.addView(s, slp);
+        mineCol.addView(prof);
+
+        LinearLayout cards = new LinearLayout(this);
+        cards.setOrientation(LinearLayout.HORIZONTAL);
+        cards.setPadding(Ui.dp(this, 16), 0, Ui.dp(this, 16), 0);
+        final int nFav = Prefs.favs(this).size();
+        final int nHist = Prefs.history(this).size();
+        cards.addView(statCard("我的收藏", nFav, () -> openBoard("我的收藏", Prefs.favs(this))));
+        View gap = new View(this);
+        cards.addView(gap, new LinearLayout.LayoutParams(Ui.dp(this, 10), 1));
+        cards.addView(statCard("观影历史", nHist, () -> openHistory()));
+        mineCol.addView(cards);
+
+        mineCol.addView(spacer(14));
+        mineCol.addView(settingRow("清理播放缓存", playCacheSize(), () -> {
+            PlayCache.clear(this);
+            renderMine();
+            android.widget.Toast.makeText(this, "播放缓存已清空", android.widget.Toast.LENGTH_SHORT).show();
+        }));
+        mineCol.addView(settingRow("清除图片缓存", cacheSize(), () -> {
+            clearCovers();
+            renderMine();
+        }));
+        mineCol.addView(settingRow("关于汇声", "v" + version(), () -> toastAbout()));
+        mineCol.addView(settingRow("线路", lineName(), () -> pickLine()));
+
+        TextView foot = Ui.label(this, "汇声 · 内容来自公开片源 · 不含任何推广位", 10, 0xFF5A5A60, false);
+        foot.setGravity(Gravity.CENTER);
+        foot.setPadding(0, Ui.dp(this, 28), 0, Ui.dp(this, 20));
+        mineCol.addView(foot);
+    }
+
+    private String lineName() {
+        String mode = Prefs.line(this);
+        if (Prefs.LINE_DNS.equals(mode)) return "普通解析";
+        if (Prefs.LINE_PROXY.equals(mode)) {
+            String px = Prefs.proxy(this);
+            return px.isEmpty() ? "代理（未填地址）" : px;
+        }
+        return "国内直连 · " + Net.lastIp();
+    }
+
+    /** 三档线路：国内直连（官方同款节点）/ 普通解析 / 自定义代理。 */
+    private void pickLine() {
+        String mode = Prefs.line(this);
+        int cur = Prefs.LINE_DNS.equals(mode) ? 1 : Prefs.LINE_PROXY.equals(mode) ? 2 : 0;
+        String[] items = {"国内直连（推荐）", "普通解析（跟随系统 DNS）", "自定义代理"};
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("线路")
+                .setSingleChoiceItems(items, cur, (d, w) -> {
+                    d.dismiss();
+                    if (w == 0) {
+                        Prefs.setLine(this, Prefs.LINE_DIRECT);
+                        Net.applyLine(Prefs.LINE_DIRECT, null);
+                        renderMine();
+                    } else if (w == 1) {
+                        Prefs.setLine(this, Prefs.LINE_DNS);
+                        Net.applyLine(Prefs.LINE_DNS, null);
+                        renderMine();
+                    } else {
+                        Prefs.setLine(this, Prefs.LINE_PROXY);
+                        editProxy();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** 走代理：填一个能出去的 HTTP 代理（host:port）。 */
+    private void editProxy() {
+        final EditText et = new EditText(this);
+        et.setHint("例如 192.168.1.100:7890");
+        et.setText(Prefs.proxy(this));
+        et.setSingleLine(true);
+        et.setTextColor(Ui.TEXT);
+        et.setHintTextColor(Ui.DIM);
+        et.setPadding(Ui.dp(this, 20), Ui.dp(this, 10), Ui.dp(this, 20), Ui.dp(this, 4));
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("自定义代理")
+                .setMessage("填一个能出去的 HTTP 代理，取片会全部走它；清空则回到国内直连。")
+                .setView(et)
+                .setPositiveButton("保存", (d, w) -> {
+                    Prefs.setProxy(this, et.getText().toString());
+                    Net.applyLine(Prefs.line(this), Prefs.proxy(this));
+                    renderMine();
+                    android.widget.Toast.makeText(this, "已保存，返回重进即生效", android.widget.Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private View statCard(String name, int n, Runnable onTap) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setGravity(Gravity.CENTER);
+        c.setBackground(Ui.round(this, Ui.CARD, 14));
+        c.setPadding(0, Ui.dp(this, 16), 0, Ui.dp(this, 16));
+        TextView num = Ui.label(this, String.valueOf(n), 20, Ui.TEXT, true);
+        num.setGravity(Gravity.CENTER);
+        c.addView(num, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+        lp.topMargin = Ui.dp(this, 4);
+        TextView nm = Ui.label(this, name, 12, Ui.SUB, false);
+        nm.setGravity(Gravity.CENTER);
+        c.addView(nm, new LinearLayout.LayoutParams(-1, -2));
+        c.setOnClickListener(v -> onTap.run());
+        c.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+        return c;
+    }
+
+    private View settingRow(String name, String value, Runnable onTap) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(Ui.dp(this, 16), Ui.dp(this, 15), Ui.dp(this, 16), Ui.dp(this, 15));
+        row.addView(Ui.label(this, name, 15, Ui.TEXT, false), new LinearLayout.LayoutParams(0, -2, 1));
+        row.addView(Ui.label(this, value, 12, Ui.DIM, false));
+        row.setOnClickListener(v -> onTap.run());
+        return row;
+    }
+
+    private View spacer(int h) {
+        View v = new View(this);
+        v.setLayoutParams(new LinearLayout.LayoutParams(1, Ui.dp(this, h)));
+        return v;
+    }
+
+    // ===================== 二级面板（更多 / 专题 / 收藏 / 历史） =====================
+
+    private void openBoard(String title, String path) {
+        final FrameLayout panel = boardShell(title);
+        final LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        ScrollView sv = new ScrollView(this);
+        sv.setVerticalScrollBarEnabled(false);
+        sv.addView(body, new ScrollView.LayoutParams(-1, -2));
+        panel.addView(sv, new FrameLayout.LayoutParams(-1, -1));
+        // 原来这里只塞本次抓到的 48 条就结束；改成走可续链的 loader：
+        // 专题页实测支持 -2- / -3- 翻页（每页 48 条互不重复），所以「更多」现在能一直翻到底。
+        mountFeed(body, sv, title, new String[]{path}, new String[0], 3, () -> true);
+        // 关键：这个面板的 ScrollView 是新造的，不挂滚动监听就永远只停在第一页 48 条。
+        sv.setOnScrollChangeListener((v, sx, sy, osx, osy) -> maybeMore());
+    }
+
+    private void openBoard(String title, List<Site.Item> items) {
+        final FrameLayout panel = boardShell(title);
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        ScrollView sv = new ScrollView(this);
+        sv.setVerticalScrollBarEnabled(false);
+        sv.addView(body, new ScrollView.LayoutParams(-1, -2));
+        panel.addView(sv, new FrameLayout.LayoutParams(-1, -1));
+        if (items.isEmpty()) {
+            TextView t = Ui.label(this, "这里还没有内容", 13, Ui.DIM, false);
+            t.setGravity(Gravity.CENTER);
+            t.setPadding(0, Ui.dp(this, 60), 0, 0);
+            body.addView(t);
+        } else {
+            body.addView(head(title, items.size()));
+            body.addView(grid(items, 3));
+        }
+    }
+
+    private void openHistory() {
+        List<Prefs.Hist> hs = Prefs.history(this);
+        List<Site.Item> items = new ArrayList<>();
+        for (Prefs.Hist h : hs) {
+            Site.Item it = new Site.Item();
+            it.id = h.id;
+            it.title = h.title;
+            it.sub = h.label == null || h.label.isEmpty() ? "上次看到 " + (h.index + 1) + " 集" : h.label;
+            items.add(it);
+        }
+        openBoard("观影历史", items);
+    }
+
+    private FrameLayout boardShell(String title) {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setBackgroundColor(Ui.BG);
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 8));
+        TextView back = Ui.label(this, "‹", 26, Ui.TEXT, false);
+        back.setPadding(Ui.dp(this, 4), 0, Ui.dp(this, 10), 0);
+        back.setOnClickListener(v -> closeTop());
+        bar.addView(back);
+        bar.addView(Ui.label(this, title, 16, Ui.TEXT, true));
+        panel.addView(bar, new LinearLayout.LayoutParams(-1, -2));
+        FrameLayout host = new FrameLayout(this);
+        panel.addView(host, new LinearLayout.LayoutParams(-1, 0, 1));
+        overlay.addView(panel, new FrameLayout.LayoutParams(-1, -1));
+        return host;
+    }
+
+    private void closeTop() {
+        if (overlay.getChildCount() > 0) overlay.removeViewAt(overlay.getChildCount() - 1);
+    }
+
+    // ===================== 搜索 =====================
+
+    private void openSearch(String kw) {
+        final FrameLayout panel = new FrameLayout(this);
+        panel.setBackgroundColor(Ui.BG);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        panel.addView(col, new FrameLayout.LayoutParams(-1, -1));
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(Ui.dp(this, 10), Ui.dp(this, 10), Ui.dp(this, 10), Ui.dp(this, 8));
+        TextView back = Ui.label(this, "‹", 26, Ui.TEXT, false);
+        back.setPadding(Ui.dp(this, 4), 0, Ui.dp(this, 8), 0);
+        back.setOnClickListener(v -> {
+            hideIme();
+            closeTop();
+        });
+        bar.addView(back);
+
+        final EditText et = new EditText(this);
+        et.setSingleLine(true);
+        et.setHint("搜索您想看的影片");
+        et.setHintTextColor(0xFF7C7C82);
+        et.setTextColor(Ui.TEXT);
+        et.setTextSize(14);
+        et.setBackground(Ui.round(this, 0xFF1B1B1F, 16));
+        et.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 12), 0);
+        et.setInputType(InputType.TYPE_CLASS_TEXT);
+        et.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        et.setText(kw);
+        bar.addView(et, new LinearLayout.LayoutParams(0, Ui.dp(this, 34), 1));
+
+        TextView go = Ui.label(this, "搜索", 14, Ui.ACCENT, true);
+        go.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 4), 0);
+        bar.addView(go);
+        col.addView(bar);
+
+        final LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        ScrollView sv = new ScrollView(this);
+        sv.setVerticalScrollBarEnabled(false);
+        sv.addView(body, new ScrollView.LayoutParams(-1, -2));
+        col.addView(sv, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        final Runnable showRecent = () -> {
+            body.removeAllViews();
+            List<String> rs = Prefs.recent(this);
+            body.addView(head(rs.isEmpty() ? "搜索历史为空" : "最近搜索", rs.size()));
+            if (rs.isEmpty()) return;
+            LinearLayout wrapRow = new LinearLayout(this);
+            wrapRow.setOrientation(LinearLayout.VERTICAL);
+            wrapRow.setPadding(Ui.dp(this, 14), 0, Ui.dp(this, 14), 0);
+            LinearLayout line = null;
+            for (int i = 0; i < rs.size(); i++) {
+                if (i % 3 == 0) {
+                    line = new LinearLayout(this);
+                    line.setOrientation(LinearLayout.HORIZONTAL);
+                    wrapRow.addView(line, new LinearLayout.LayoutParams(-1, -2));
+                }
+                final String k = rs.get(i);
+                TextView c = Ui.label(this, k, 12, 0xFFC9C9CF, false);
+                c.setBackground(Ui.round(this, 0xFF25252A, 15));
+                c.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+                lp.rightMargin = Ui.dp(this, 8);
+                lp.bottomMargin = Ui.dp(this, 8);
+                c.setOnClickListener(v -> {
+                    et.setText(k);
+                    et.setSelection(k.length());
+                    doSearch(et.getText().toString(), body);
+                });
+                line.addView(c, lp);
+            }
+            body.addView(wrapRow);
+        };
+
+        final Runnable submit = () -> {
+            hideIme();
+            doSearch(et.getText().toString(), body);
+        };
+        et.setOnEditorActionListener((v, actionId, event) -> {
+            submit.run();
+            return true;
+        });
+        go.setOnClickListener(v -> submit.run());
+
+        overlay.addView(panel, new FrameLayout.LayoutParams(-1, -1));
+        showRecent.run();
+        et.postDelayed(() -> {
+            et.requestFocus();
+            InputMethodManager im = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            im.showSoftInput(et, InputMethodManager.SHOW_IMPLICIT);
+        }, 120);
+    }
+
+    private void doSearch(final String kw, final LinearLayout body) {
+        final String q = kw == null ? "" : kw.trim();
+        if (q.isEmpty()) return;
+        Prefs.addRecent(this, q);
+        body.removeAllViews();
+        loading(body);
+        pool.execute(() -> {
+            List<Site.Item> r;
+            try {
+                r = Site.search(q);
+            } catch (Throwable t) {
+                r = new ArrayList<Site.Item>();
+            }
+            final List<Site.Item> fr = r;
+            ui.post(() -> {
+                body.removeAllViews();
+                if (fr.isEmpty()) {
+                    body.addView(head("没有找到「" + q + "」", 0));
+                    return;
+                }
+                body.addView(head("「" + q + "」共 " + fr.size() + " 个结果", fr.size()));
+                body.addView(grid(fr, 3));
+            });
+        });
+    }
+
+    private void hideIme() {
+        InputMethodManager im = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (getCurrentFocus() != null) im.hideSoftInputFromWindow(getCurrentFocus().getWindowToken(), 0);
+    }
+
+    // ===================== 杂项 =====================
+
+    private void open(Site.Item it) {
+        Intent i = new Intent(this, DetailActivity.class);
+        i.putExtra("id", it.id);
+        i.putExtra("title", it.title);
+        i.putExtra("sub", it.sub);
+        i.putExtra("poster", it.poster);
+        startActivity(i);
+    }
+
+    private static boolean empty(String s) {
+        return s == null || s.trim().isEmpty();
+    }
+
+    private String version() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Throwable t) {
+            return "1.5";
+        }
+    }
+
+    private String cacheSize() {
+        long n = 0;
+        java.io.File d = Covers.dir(this);
+        if (d.exists()) {
+            java.io.File[] fs = d.listFiles();
+            if (fs != null) for (java.io.File f : fs) n += f.length();
+        }
+        return n > 0 ? (n / 1024 / 1024) + " MB" : "0 MB";
+    }
+
+    private void clearCovers() {
+        java.io.File d = Covers.dir(this);
+        if (d.exists()) {
+            java.io.File[] fs = d.listFiles();
+            if (fs != null) for (java.io.File f : fs) f.delete();
+        }
+        Covers.clearMem();
+        java.io.File fd = FrameCover.dir(this);
+        java.io.File[] fs2 = fd.listFiles();
+        if (fs2 != null) for (java.io.File f : fs2) f.delete();
+    }
+
+    private String playCacheSize() {
+        long n = PlayCache.bytes(this);
+        if (n <= 0) return "0 MB";
+        if (n >= 1024L * 1024 * 1024) return String.format(java.util.Locale.US, "%.1f GB", n / 1073741824.0);
+        return (n / 1024 / 1024) + " MB";
+    }
+
+    private void toastAbout() {
+        android.widget.Toast.makeText(this, "汇声 v" + version() + " · 自己写的壳，不含推广位", android.widget.Toast.LENGTH_SHORT).show();
+    }
+
+
+    @Override
+    protected void onNewIntent(Intent in) {
+        super.onNewIntent(in);
+        setIntent(in);
+        applyIntent(in);
+        if (in.getStringExtra("kw") != null) openSearch(in.getStringExtra("kw"));
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (overlay.getChildCount() > 0) {
+            hideIme();
+            closeTop();
+            return;
+        }
+        if (page != 0) {
+            setPage(0);
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (page == 3) renderMine();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        stopHero();
+    }
+}
