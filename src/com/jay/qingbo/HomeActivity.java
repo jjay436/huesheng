@@ -73,17 +73,19 @@ public class HomeActivity extends Activity {
     private LinearLayout mineCol;      // 我的
     private LinearLayout mineHead;
     private LinearLayout favCount;
+    private LinearLayout liveCol;      // 直播（底栏最后一位）
+    private ScrollView liveScroll;
 
-    private int page = 0;              // 0 首页 1 发现 2 看啥片 3 我的
+    private int page = 0;              // 0 首页 1 发现 2 看啥片 3 我的 4 直播
     private int topTab = 0;
     private int discTab = 0;
     private int feedTab = 0;
     private int seq = 0;
 
     private final TextView[] tabLabels = new TextView[10];
-    private final LinearLayout[] navItems = new LinearLayout[4];
-    private final Ico[] navIco = new Ico[4];
-    private final TextView[] navLabel = new TextView[4];
+    private final LinearLayout[] navItems = new LinearLayout[5];
+    private final Ico[] navIco = new Ico[5];
+    private final TextView[] navLabel = new TextView[5];
 
     private ScrollView feedScroll;
     private ScrollView discScroll;
@@ -140,6 +142,7 @@ public class HomeActivity extends Activity {
         buildDiscView();
         buildFeedView();
         buildMineView();
+        buildLiveView();
         applyIntent(getIntent());
         syncTabStyle();
         scrollTabIntoView(topTab);
@@ -238,8 +241,8 @@ public class HomeActivity extends Activity {
         nav.setOrientation(LinearLayout.HORIZONTAL);
         nav.setBackgroundColor(0xFF0B0B0D);
         nav.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 16));
-        String[] names = {"首页", "发现", "看啥片", "我的"};
-        for (int i = 0; i < 4; i++) {
+        String[] names = {"首页", "发现", "看啥片", "我的", "直播"};
+        for (int i = 0; i < 5; i++) {
             final int idx = i;
             LinearLayout item = new LinearLayout(this);
             item.setOrientation(LinearLayout.VERTICAL);
@@ -325,10 +328,27 @@ public class HomeActivity extends Activity {
                 pb.lineTo(10 * u, 21 * u);
                 pb.close();
                 cv.drawPath(pb, p);
-            } else {                               // 我的：人
+            } else if (type == 3) {                // 我的：人
                 cv.drawCircle(12 * u, 8 * u, 4 * u, p);
                 RectF r = new RectF(4 * u, 15 * u, 20 * u, 27 * u);
                 cv.drawArc(r, 180, 180, false, p);
+            } else {                               // 直播：电视 + 播放三角
+                RectF r = new RectF(3 * u, 5 * u, 21 * u, 17.5f * u);
+                cv.drawRoundRect(r, 2.2f * u, 2.2f * u, p);
+                Path pv = new Path();
+                pv.moveTo(8.6f * u, 2 * u);
+                pv.lineTo(12 * u, 5 * u);
+                pv.lineTo(15.4f * u, 2 * u);
+                cv.drawPath(pv, p);
+                cv.drawLine(9.5f * u, 20.5f * u, 14.5f * u, 20.5f * u, p);
+                Path tr = new Path();
+                tr.moveTo(10.2f * u, 8.6f * u);
+                tr.lineTo(15.4f * u, 11.2f * u);
+                tr.lineTo(10.2f * u, 13.8f * u);
+                tr.close();
+                p.setStyle(Paint.Style.FILL);
+                cv.drawPath(tr, p);
+                p.setStyle(Paint.Style.STROKE);
             }
             cv.restore();
         }
@@ -381,10 +401,21 @@ public class HomeActivity extends Activity {
         renderMine();
     }
 
+    /** 底栏最后一位：直播。同一套分组胶囊 + 台标宫格，进页时才画。 */
+    private void buildLiveView() {
+        liveScroll = new ScrollView(this);
+        liveScroll.setVerticalScrollBarEnabled(false);
+        liveCol = new LinearLayout(this);
+        liveCol.setOrientation(LinearLayout.VERTICAL);
+        liveCol.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 18));
+        liveScroll.addView(liveCol, new ScrollView.LayoutParams(-1, -2));
+        contentBox.addView(liveScroll, new FrameLayout.LayoutParams(-1, -1));
+    }
+
     private void setPage(int p) {
         page = p;
         if (subScroll != null && p != 0) subScroll.setVisibility(View.GONE);
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 5; i++) {
             contentBox.getChildAt(i).setVisibility(i == p ? View.VISIBLE : View.GONE);
             navIco[i].setOn(i == p);
             navLabel[i].setTextColor(i == p ? Ui.ACCENT : Ui.SUB);
@@ -399,6 +430,7 @@ public class HomeActivity extends Activity {
             if (p == 1) renderDisc();
             if (p == 2) renderFeed();
             if (p == 3) renderMine();
+            if (p == 4) liveBoard(liveCol);
         }
     }
 
@@ -596,6 +628,7 @@ public class HomeActivity extends Activity {
             }
             if (cur[0] == null || !gs.contains(cur[0])) cur[0] = gs.get(0);
 
+            final TextView[] keep = new TextView[1];
             for (final String g : gs) {
                 boolean on = g.equals(cur[0]);
                 TextView t = Ui.label(this, g, 14, on ? Ui.TEXT : 0xFFBFBFC6, on);
@@ -609,9 +642,15 @@ public class HomeActivity extends Activity {
                     paint[0].run();
                 });
                 pills.addView(t, lp);
+                if (on) keep[0] = t;
             }
             TextView more = srcPill();
             pills.addView(more, new LinearLayout.LayoutParams(-2, -2));
+            // 重绘后胶囊会回到最左，把当前分组那颗重新滚出来
+            if (keep[0] != null && hs != null) {
+                final TextView kt = keep[0];
+                hs.post(() -> hs.smoothScrollTo(Math.max(0, kt.getLeft() - Ui.dp(this, 12)), 0));
+            }
 
             List<Live.Ch> list = Live.groupChannels(cur[0]);
             if (list.isEmpty()) {
@@ -652,6 +691,14 @@ public class HomeActivity extends Activity {
                 paint[0].run();
             }
         });
+        // B 站跟电视台并行拉：谁先到谁先画，互不耽误
+        Bili.loadIfNeeded(this, new Runnable() {
+            @Override
+            public void run() {
+                Live.syncBili();
+                paint[0].run();
+            }
+        });
     }
 
     /** 分组行末尾那颗「源 +」：随时能换/加自定义 m3u，哪怕当前一条源都没拉到。 */
@@ -684,6 +731,17 @@ public class HomeActivity extends Activity {
         iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
         iv.setVisibility(View.GONE);
         box.addView(iv, new FrameLayout.LayoutParams(-1, -1));
+        // B 站直播间：右上角挂在线人气
+        if (ch.sub != null && !ch.sub.isEmpty()) {
+            TextView tag = Ui.label(this, ch.sub, 9, 0xF2FFFFFF, false);
+            tag.setPadding(Ui.dp(this, 4), Ui.dp(this, 1), Ui.dp(this, 4), Ui.dp(this, 1));
+            tag.setBackground(Ui.round(this, 0x66000000, 6));
+            FrameLayout.LayoutParams tp =
+                    new FrameLayout.LayoutParams(-2, -2, Gravity.END | Gravity.TOP);
+            tp.topMargin = Ui.dp(this, 4);
+            tp.rightMargin = Ui.dp(this, 4);
+            box.addView(tag, tp);
+        }
         LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(-1, Ui.dp(this, 66));
         cell.addView(box, bp);
 
@@ -716,15 +774,39 @@ public class HomeActivity extends Activity {
     }
 
     /** 起播：把同名频道的其它源地址一起带进播放页，播不动自动换下一条。 */
-    private void playLive(Live.Ch ch) {
+    private void playLive(final Live.Ch ch) {
+        if (ch.bili()) {
+            // 直播间地址带 expires，不存列表里，点开才换一条新的
+            toast("正在获取「" + ch.name + "」的直播地址…");
+            pool.execute(() -> {
+                final String u = Bili.playUrl(ch.roomId);
+                ui.post(() -> {
+                    if (u == null || u.isEmpty()) {
+                        toast("这个直播间现在取不到地址，换一个试试");
+                        return;
+                    }
+                    openLive(ch, u);
+                });
+            });
+            return;
+        }
+        openLive(ch, ch.url);
+    }
+
+    private void openLive(Live.Ch ch, String url) {
         List<String> alt = Live.altsOf(ch.name);
-        if (alt.isEmpty()) alt.add(ch.url);
+        if (alt.isEmpty()) alt.add(url);
         Intent in = new Intent(this, PlayerActivity.class);
-        in.putExtra("play", ch.url);
+        in.putExtra("play", url);
         in.putExtra("title", ch.name);
         in.putExtra("live", true);
-        in.putExtra("line", "直播");
+        in.putExtra("line", ch.bili() ? "B站直播" : "直播");
         in.putExtra("alts", alt.toArray(new String[0]));
+        if (ch.bili()) {
+            in.putExtra("bili", ch.roomId);
+            in.putExtra("ref", Bili.REF);
+            in.putExtra("origin", Bili.ORIGIN);
+        }
         startActivity(in);
     }
 

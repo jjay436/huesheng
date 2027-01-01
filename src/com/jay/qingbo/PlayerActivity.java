@@ -72,6 +72,9 @@ public class PlayerActivity extends Activity {
     private boolean liveIn = false;
     private String[] liveAlt = new String[0];
     private final java.util.HashSet<String> triedLive = new java.util.HashSet<String>();
+    /** B 站直播间 id：地址会过期，播不动就按它重取一次。 */
+    private int biliRoom = 0;
+    private boolean biliRetried = false;
     private long startPos = 0;
     private boolean dragging = false, resolving = false, full = false;
     private int errRetried = 0;
@@ -198,6 +201,7 @@ public class PlayerActivity extends Activity {
         liveIn = getIntent().getBooleanExtra("live", false);
         String[] liveAlts = getIntent().getStringArrayExtra("alts");
         if (liveAlts != null) liveAlt = liveAlts;
+        biliRoom = getIntent().getIntExtra("bili", 0);
 
         applyVideoSize();
         sheet.post(this::applyVideoSize);
@@ -731,6 +735,33 @@ public class PlayerActivity extends Activity {
             }
         }
         if (next == null) {
+            // B 站：备用地址没有，但直播间还在，按 roomId 重取一次新地址（老的过期了）
+            if (biliRoom > 0 && !biliRetried) {
+                biliRetried = true;
+                tvTip.setText(why + "，重新取一次 B 站直播地址…");
+                new Thread(() -> {
+                    String fresh = null;
+                    try {
+                        fresh = Bili.playUrl(biliRoom);
+                    } catch (Throwable ignore) {
+                    }
+                    final String f = fresh;
+                    ui.post(() -> {
+                        if (f == null || f.isEmpty() || triedLive.contains(f)) {
+                            tvTip.setText(why + "\n这个直播间暂时取不到地址\n点右上角外部播放试试");
+                            return;
+                        }
+                        triedLive.add(f);
+                        playUrl = f;
+                        if (player != null) {
+                            player.release();
+                            player = null;
+                        }
+                        startPlay(f);
+                    });
+                }).start();
+                return;
+            }
             tvTip.setText(why + "\n这个频道的备用源都试过了\n点右上角外部播放试试");
             return;
         }

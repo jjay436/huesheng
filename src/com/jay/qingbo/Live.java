@@ -43,18 +43,40 @@ import java.util.zip.GZIPInputStream;
  */
 public final class Live {
 
-    /** 一个直播频道。 */
+    /** 一个直播频道。m3u 频道 url 就是直链；B 站频道 url 为空，点开时才按 roomId 换地址。 */
     public static final class Ch {
         public final String name;
         public final String group;
         public final String url;
         public final String logo;
+        /** m3u / bili */
+        public final String kind;
+        public final int roomId;
+        /** 台标上那撮小字（B 站在线人气），电视台为空。 */
+        public final String sub;
 
         public Ch(String name, String group, String url, String logo) {
+            this(name, group, url, logo, "m3u", 0, "");
+        }
+
+        public Ch(String name, String group, String url, String logo,
+                  String kind, int roomId, String sub) {
             this.name = name == null ? "" : name.trim();
             this.group = group == null ? "其它" : group.trim();
             this.url = url == null ? "" : url.trim();
             this.logo = logo == null ? "" : logo.trim();
+            this.kind = kind == null ? "m3u" : kind;
+            this.roomId = roomId;
+            this.sub = sub == null ? "" : sub.trim();
+        }
+
+        public boolean bili() {
+            return "bili".equals(kind);
+        }
+
+        /** 跨源合并用的 key：B 站按 roomId 唯一，绝不跟同名电视台并到一起。 */
+        public String key() {
+            return bili() ? "BILI:" + roomId : normKey(name);
         }
     }
 
@@ -77,7 +99,10 @@ public final class Live {
     };
 
     private static final Object LOCK = new Object();
-    private static final List<Ch> LIST = new ArrayList<Ch>();
+    /** m3u 合并出来的电视台。 */
+    private static final List<Ch> TV = new ArrayList<Ch>();
+    /** B 站直播间，跟在电视台后面。 */
+    private static final List<Ch> BLIST = new ArrayList<Ch>();
     private static final Map<String, List<String>> ALTS = new LinkedHashMap<String, List<String>>();
     private static volatile long at = 0L;
     private static volatile String lastError = null;
@@ -89,7 +114,7 @@ public final class Live {
 
     public static boolean ready() {
         synchronized (LOCK) {
-            return !LIST.isEmpty();
+            return !TV.isEmpty() || !BLIST.isEmpty();
         }
     }
 
@@ -99,22 +124,23 @@ public final class Live {
 
     public static List<Ch> channels() {
         synchronized (LOCK) {
-            return new ArrayList<Ch>(LIST);
+            return allLocked();
         }
     }
 
     public static List<String> groups() {
         List<String> out = new ArrayList<String>();
         synchronized (LOCK) {
+            List<Ch> all = allLocked();
             for (String g : GROUP_ORDER) {
-                for (Ch ch : LIST) {
+                for (Ch ch : all) {
                     if (g.equals(ch.group)) {
                         out.add(g);
                         break;
                     }
                 }
             }
-            for (Ch ch : LIST) {
+            for (Ch ch : all) {
                 if (!out.contains(ch.group)) out.add(ch.group);
             }
         }
@@ -124,11 +150,49 @@ public final class Live {
     public static List<Ch> groupChannels(String group) {
         List<Ch> out = new ArrayList<Ch>();
         synchronized (LOCK) {
-            for (Ch ch : LIST) {
+            for (Ch ch : allLocked()) {
                 if (group == null || group.equals(ch.group)) out.add(ch);
             }
         }
         return out;
+    }
+
+    /** 电视台在前、B 站分组在后；调用方必须已经持有 LOCK。 */
+    private static List<Ch> allLocked() {
+        List<Ch> out = new ArrayList<Ch>(TV.size() + BLIST.size());
+        out.addAll(TV);
+        out.addAll(BLIST);
+        return out;
+    }
+
+    /**
+     * B 站房间表变了就调一次：把直播间拍平成频道，接在电视台后面。
+     * 直播间地址带 expires，所以这里只存 roomId，点开时再换地址。
+     */
+    public static void syncBili() {
+        List<Ch> out = new ArrayList<Ch>();
+        Map<Integer, List<Bili.Room>> rooms = Bili.rooms();
+        for (Map.Entry<Integer, List<Bili.Room>> e : rooms.entrySet()) {
+            String g = "B站·" + Bili.areaName(e.getKey());
+            List<Bili.Room> v = e.getValue();
+            if (v == null) continue;
+            for (Bili.Room r : v) {
+                String nm = clip(r.label(), 14);
+                if (nm.isEmpty()) continue;
+                out.add(new Ch(nm, g, "", r.cover, "bili", r.roomId, r.sub));
+            }
+        }
+        synchronized (LOCK) {
+            BLIST.clear();
+            BLIST.addAll(out);
+        }
+        Log.i("qingbo", "live bili channels=" + out.size());
+    }
+
+    private static String clip(String s, int n) {
+        if (s == null) return "";
+        String t = s.trim();
+        return t.length() <= n ? t : t.substring(0, n) + "…";
     }
 
     /** 同名频道的全部可用地址，第一条是主地址；主地址坏了按顺序往下试。 */
@@ -287,7 +351,7 @@ public final class Live {
         final Map<String, List<String>> alts = new LinkedHashMap<String, List<String>>();
         for (List<Ch> part : parts) {
             for (Ch ch : part) {
-                String k = normKey(ch.name);
+                String k = ch.key();
                 if (k.isEmpty()) continue;
                 List<String> a = alts.get(k);
                 if (a == null) {
@@ -295,13 +359,19 @@ public final class Live {
                     alts.put(k, a);
                     head.put(k, ch);
                 }
-                if (!a.contains(ch.url)) a.add(ch.url);
+                if (!ch.url.isEmpty() && !a.contains(ch.url)) a.add(ch.url);
             }
         }
 
         final List<Ch> merged = new ArrayList<Ch>();
         for (Map.Entry<String, List<String>> e : alts.entrySet()) {
             List<String> a = e.getValue();
+            Ch base = head.get(e.getKey());
+            if (a.isEmpty()) {
+                merged.add(new Ch(base.name, base.group, base.url, base.logo,
+                        base.kind, base.roomId, base.sub));
+                continue;
+            }
             // IPv4 优先：带方括号的 IPv6 地址在没有公网 IPv6 的网络上一点就 400，
             // 把它排到后面，主地址尽量给一条普通 IPv4。
             List<String> v4 = new ArrayList<String>();
@@ -314,13 +384,13 @@ public final class Live {
             ordered.addAll(v6);
             a.clear();
             a.addAll(ordered);
-            Ch base = head.get(e.getKey());
-            merged.add(new Ch(base.name, base.group, a.get(0), base.logo));
+            merged.add(new Ch(base.name, base.group, a.get(0), base.logo,
+                    base.kind, base.roomId, base.sub));
         }
 
         synchronized (LOCK) {
-            LIST.clear();
-            LIST.addAll(merged);
+            TV.clear();
+            TV.addAll(merged);
             ALTS.clear();
             ALTS.putAll(alts);
             at = System.currentTimeMillis();
@@ -337,7 +407,7 @@ public final class Live {
                 OutputStream os = new FileOutputStream(f);
                 StringBuilder sb = new StringBuilder();
                 sb.append("#").append(at).append('\n');
-                for (Ch ch : LIST) {
+                for (Ch ch : TV) {
                     sb.append(esc(ch.group)).append('\t').append(esc(ch.name)).append('\t')
                             .append(esc(ch.url)).append('\t').append(esc(ch.logo)).append('\n');
                 }
