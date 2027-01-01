@@ -1,0 +1,14 @@
+# 构建产物
+out/
+*.apk
+*.apk.idsig
+
+# 签名与本地配置（绝不入库）
+*.jks
+*.keystore
+local.properties
+*.bak
+*.bak.*
+
+# 抓站临时快照
+seed_*.html
