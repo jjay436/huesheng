@@ -114,7 +114,14 @@ public final class Live {
 
     public static boolean ready() {
         synchronized (LOCK) {
-            return !TV.isEmpty() || !BLIST.isEmpty();
+            return !TV.isEmpty();
+        }
+    }
+
+    /** B 站房间是否已经拉到了（独立于电视台，供首页「B站」分类用）。 */
+    public static boolean biliReady() {
+        synchronized (LOCK) {
+            return !BLIST.isEmpty();
         }
     }
 
@@ -131,7 +138,7 @@ public final class Live {
     public static List<String> groups() {
         List<String> out = new ArrayList<String>();
         synchronized (LOCK) {
-            List<Ch> all = allLocked();
+            List<Ch> all = new ArrayList<Ch>(TV);
             for (String g : GROUP_ORDER) {
                 for (Ch ch : all) {
                     if (g.equals(ch.group)) {
@@ -150,7 +157,29 @@ public final class Live {
     public static List<Ch> groupChannels(String group) {
         List<Ch> out = new ArrayList<Ch>();
         synchronized (LOCK) {
-            for (Ch ch : allLocked()) {
+            for (Ch ch : TV) {
+                if (group == null || group.equals(ch.group)) out.add(ch);
+            }
+        }
+        return out;
+    }
+
+    /** B 站分组（按房间表里的分区出现顺序），与电视台分组完全分开。 */
+    public static List<String> biliGroups() {
+        List<String> out = new ArrayList<String>();
+        synchronized (LOCK) {
+            for (Ch ch : BLIST) {
+                if (!out.contains(ch.group)) out.add(ch.group);
+            }
+        }
+        return out;
+    }
+
+    /** 某个 B 站分区里的全部直播间。 */
+    public static List<Ch> biliChannels(String group) {
+        List<Ch> out = new ArrayList<Ch>();
+        synchronized (LOCK) {
+            for (Ch ch : BLIST) {
                 if (group == null || group.equals(ch.group)) out.add(ch);
             }
         }

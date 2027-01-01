@@ -2,6 +2,7 @@ package com.jay.qingbo;
 
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Log;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -162,6 +163,7 @@ public final class Site {
         if (playUrl != null && (playUrl.contains(".m3u8") || playUrl.contains(".mp4"))) return playUrl;
         String html = Net.get(playUrl, Net.BASE + "/");
         String r = matchSource(html);
+        Log.i("qingbo", "resolve " + playUrl + " html=" + (html == null ? -1 : html.length()) + " -> [" + r + "]");
         return r;
     }
 
@@ -204,6 +206,7 @@ public final class Site {
             {"韩剧", "/topic/detail/849-.html"},
             {"动漫", "/channel/3.html"},
             {"综艺纪录", "/channel/4.html"},
+            {"B站", ""},
     };
 
     /**

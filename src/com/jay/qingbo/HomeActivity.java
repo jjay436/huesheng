@@ -54,6 +54,10 @@ public class HomeActivity extends Activity {
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService pool = Executors.newFixedThreadPool(3);
+    /** 封面图专用池：宫格里几十上百张图不能跟取播地址、拉列表抢同一批线程。 */
+    private final ExecutorService imgPool = Executors.newFixedThreadPool(3);
+    /** B 站取地址在飞，防连点重复开页。 */
+    private boolean biliPicking;
     private final Map<String, List<Site.Item>> cache = new HashMap<String, List<Site.Item>>();
     private final Map<String, List<Site.Rank>> rankCache = new HashMap<String, List<Site.Rank>>();
 
@@ -83,6 +87,12 @@ public class HomeActivity extends Activity {
     private int seq = 0;
 
     private final TextView[] tabLabels = new TextView[10];
+    /** 底栏顺序 → 页面索引：首页 0 / 发现 1 / 看啥片 2 / 直播 3 / 我的 4（我的固定最右）。 */
+    private static final int[] NAV_PAGE = {0, 1, 2, 3, 4};
+    /** 底栏顺序 → 图标：0 房子 / 1 菱形 / 2 点赞 / 4 电视 / 3 人。 */
+    private static final int[] NAV_ICO = {0, 1, 2, 4, 3};
+    /** 首页「B站」分类里当前选中的分区。 */
+    private String biliGroup;
     private final LinearLayout[] navItems = new LinearLayout[5];
     private final Ico[] navIco = new Ico[5];
     private final TextView[] navLabel = new TextView[5];
@@ -141,8 +151,8 @@ public class HomeActivity extends Activity {
         buildHomeView();
         buildDiscView();
         buildFeedView();
+        buildLiveView();      // 排在「我的」之前：contentBox 子 view 索引必须等于页面索引
         buildMineView();
-        buildLiveView();
         applyIntent(getIntent());
         syncTabStyle();
         scrollTabIntoView(topTab);
@@ -150,12 +160,12 @@ public class HomeActivity extends Activity {
         if (b == null && getIntent().getStringExtra("kw") != null) openSearch(getIntent().getStringExtra("kw"));
     }
 
-    /** 调试/外部入口：--ei page 0..3 --ei tab 0..8 --es kw 关键词。 */
+    /** 调试/外部入口：--ei page 0..4 --ei tab 0..9 --es kw 关键词。 */
     private void applyIntent(Intent in) {
         int tb = in.getIntExtra("tab", -1);
         if (tb >= 0 && tb < Site.TOP_TABS.length) topTab = tb;
         int pg = in.getIntExtra("page", 0);
-        if (pg < 0 || pg > 3) pg = 0;
+        if (pg < 0 || pg > 4) pg = 0;
         if (in.getIntExtra("disc", -1) >= 0) discTab = Math.max(0, Math.min(4, in.getIntExtra("disc", 0)));
         setPage(pg);
     }
@@ -241,13 +251,13 @@ public class HomeActivity extends Activity {
         nav.setOrientation(LinearLayout.HORIZONTAL);
         nav.setBackgroundColor(0xFF0B0B0D);
         nav.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 16));
-        String[] names = {"首页", "发现", "看啥片", "我的", "直播"};
+        String[] names = {"首页", "发现", "看啥片", "直播", "我的"};
         for (int i = 0; i < 5; i++) {
-            final int idx = i;
+            final int idx = NAV_PAGE[i];
             LinearLayout item = new LinearLayout(this);
             item.setOrientation(LinearLayout.VERTICAL);
             item.setGravity(Gravity.CENTER);
-            Ico ic = new Ico(this, i);
+            Ico ic = new Ico(this, NAV_ICO[i]);
             item.addView(ic, new LinearLayout.LayoutParams(Ui.dp(this, 22), Ui.dp(this, 22)));
             TextView lb = Ui.label(this, names[i], 10, Ui.SUB, false);
             LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(-2, -2);
@@ -416,9 +426,10 @@ public class HomeActivity extends Activity {
         page = p;
         if (subScroll != null && p != 0) subScroll.setVisibility(View.GONE);
         for (int i = 0; i < 5; i++) {
+            boolean on = NAV_PAGE[i] == p;
             contentBox.getChildAt(i).setVisibility(i == p ? View.VISIBLE : View.GONE);
-            navIco[i].setOn(i == p);
-            navLabel[i].setTextColor(i == p ? Ui.ACCENT : Ui.SUB);
+            navIco[i].setOn(on);
+            navLabel[i].setTextColor(on ? Ui.ACCENT : Ui.SUB);
         }
         tabScroll.setVisibility(p == 0 ? View.VISIBLE : View.GONE);
         if (p == 0) {
@@ -429,8 +440,8 @@ public class HomeActivity extends Activity {
             stopHero();
             if (p == 1) renderDisc();
             if (p == 2) renderFeed();
-            if (p == 3) renderMine();
-            if (p == 4) liveBoard(liveCol);
+            if (p == 3) liveBoard(liveCol);
+            if (p == 4) renderMine();
         }
     }
 
@@ -691,7 +702,93 @@ public class HomeActivity extends Activity {
                 paint[0].run();
             }
         });
-        // B 站跟电视台并行拉：谁先到谁先画，互不耽误
+    }
+
+    /**
+     * 首页「B站」分类：分区胶囊 + 三列直播间宫格。
+     * 跟电视台完全分开，各拉各的、各画各的。
+     */
+    private void biliBoard(final LinearLayout body) {
+        body.removeAllViews();
+        final LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 18));
+        body.addView(col, new LinearLayout.LayoutParams(-1, -2));
+
+        final LinearLayout pills = new LinearLayout(this);
+        pills.setOrientation(LinearLayout.HORIZONTAL);
+        HorizontalScrollView hs = new HorizontalScrollView(this);
+        hs.setHorizontalScrollBarEnabled(false);
+        hs.addView(pills, new FrameLayout.LayoutParams(-2, -1));
+        LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(-1, -2);
+        hp.topMargin = Ui.dp(this, 6);
+        col.addView(hs, hp);
+
+        final LinearLayout grid = new LinearLayout(this);
+        grid.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams gp = new LinearLayout.LayoutParams(-1, -2);
+        gp.topMargin = Ui.dp(this, 10);
+        col.addView(grid, gp);
+
+        final Runnable[] paint = new Runnable[1];
+        paint[0] = () -> {
+            pills.removeAllViews();
+            grid.removeAllViews();
+            List<String> gs = Live.biliGroups();
+            if (gs.isEmpty()) {
+                liveTip(grid, Bili.lastError() == null ? "正在拉取 B 站直播间…" : Bili.lastError());
+                return;
+            }
+            if (biliGroup == null || !gs.contains(biliGroup)) biliGroup = gs.get(0);
+
+            final TextView[] keep = new TextView[1];
+            for (final String g : gs) {
+                boolean on = g.equals(biliGroup);
+                TextView t = Ui.label(this, g, 14, on ? Ui.TEXT : 0xFFBFBFC6, on);
+                t.setPadding(Ui.dp(this, 13), Ui.dp(this, 7), Ui.dp(this, 13), Ui.dp(this, 7));
+                t.setBackground(Ui.round(this, on ? 0x3DFFFFFF : 0x14FFFFFF, 14));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+                lp.rightMargin = Ui.dp(this, 7);
+                t.setOnClickListener(v -> {
+                    biliGroup = g;
+                    paint[0].run();
+                });
+                pills.addView(t, lp);
+                if (on) keep[0] = t;
+            }
+            if (keep[0] != null) {
+                final TextView kt = keep[0];
+                hs.post(() -> hs.smoothScrollTo(Math.max(0, kt.getLeft() - Ui.dp(this, 12)), 0));
+            }
+
+            List<Live.Ch> list = Live.biliChannels(biliGroup);
+            if (list.isEmpty()) {
+                liveTip(grid, "这个分区现在没人在播");
+                return;
+            }
+            LinearLayout row = null;
+            for (int i = 0; i < list.size(); i++) {
+                if (i % 3 == 0) {
+                    row = new LinearLayout(this);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-1, -2);
+                    rp.bottomMargin = Ui.dp(this, 8);
+                    grid.addView(row, rp);
+                }
+                LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(0, -2, 1f);
+                if (i % 3 != 0) cp.leftMargin = Ui.dp(this, 8);
+                row.addView(liveCell(list.get(i)), cp);
+            }
+            int rest = (3 - list.size() % 3) % 3;
+            for (int i = 0; i < rest; i++) {
+                View blank = new View(this);
+                LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(0, 1, 1f);
+                cp.leftMargin = Ui.dp(this, 8);
+                row.addView(blank, cp);
+            }
+        };
+
+        paint[0].run();
         Bili.loadIfNeeded(this, new Runnable() {
             @Override
             public void run() {
@@ -699,6 +796,15 @@ public class HomeActivity extends Activity {
                 paint[0].run();
             }
         });
+    }
+
+    /** 首页「B站」分类的页面骨架：头卡（说明）+ 分区宫格，整块塞进首页的滚动容器。 */
+    private void renderBiliHome() {
+        homeCol.removeAllViews();
+        stopHero();
+        feed = null;                       // 别让首页滚动触发站点列表的「加载更多」
+        if (homeScroll != null) homeScroll.post(() -> homeScroll.scrollTo(0, 0));
+        biliBoard(homeCol);
     }
 
     /** 分组行末尾那颗「源 +」：随时能换/加自定义 m3u，哪怕当前一条源都没拉到。 */
@@ -756,7 +862,7 @@ public class HomeActivity extends Activity {
         cell.setOnClickListener(v -> playLive(ch));
 
         if (ch.logo != null && !ch.logo.isEmpty()) {
-            pool.execute(() -> {
+            imgPool.execute(() -> {
                 Bitmap b = null;
                 try {
                     b = Net.image(ch.logo, Ui.dp(this, 140));
@@ -777,17 +883,20 @@ public class HomeActivity extends Activity {
     private void playLive(final Live.Ch ch) {
         if (ch.bili()) {
             // 直播间地址带 expires，不存列表里，点开才换一条新的
+            if (biliPicking) return;
+            biliPicking = true;
             toast("正在获取「" + ch.name + "」的直播地址…");
-            pool.execute(() -> {
+            new Thread(() -> {
                 final String u = Bili.playUrl(ch.roomId);
                 ui.post(() -> {
+                    biliPicking = false;
                     if (u == null || u.isEmpty()) {
                         toast("这个直播间现在取不到地址，换一个试试");
                         return;
                     }
                     openLive(ch, u);
                 });
-            });
+            }, "bili-url").start();
             return;
         }
         openLive(ch, ch.url);
@@ -1056,6 +1165,10 @@ public class HomeActivity extends Activity {
             return;
         }
         final String name = Site.TOP_TABS[topTab][0];
+        if ("B站".equals(name)) {
+            renderBiliHome();
+            return;
+        }
         final int tabNow = topTab;
         final int subNow = subIdx;
         if (homeScroll != null) homeScroll.post(() -> homeScroll.scrollTo(0, 0));
