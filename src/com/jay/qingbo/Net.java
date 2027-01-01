@@ -98,6 +98,11 @@ public final class Net {
         return proxy != null;
     }
 
+    /** 给直播源这类"非站点"请求复用同一个出口代理。 */
+    public static java.net.Proxy proxyOrNull() {
+        return proxy;
+    }
+
     /** 一键把「线路」设置应用到网络层。 */
     public static void applyLine(String mode, String proxyValue) {
         boolean isProxy = "proxy".equals(mode) && proxyValue != null && !proxyValue.trim().isEmpty();

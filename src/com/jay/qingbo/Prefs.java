@@ -50,6 +50,37 @@ public final class Prefs {
         return c.getSharedPreferences(NAME, Context.MODE_PRIVATE);
     }
 
+    // ---- 自定义直播源（一行一个 m3u 地址，空=只用内置） ----
+    public static List<String> liveSources(Context c) {
+        List<String> out = new ArrayList<>();
+        String s = sp(c).getString("live_src", "");
+        for (String x : s.split("\n")) {
+            x = x.trim();
+            if (!x.isEmpty()) out.add(x);
+        }
+        return out;
+    }
+
+    public static void setLiveSources(Context c, List<String> list) {
+        List<String> clean = new ArrayList<>();
+        if (list != null) {
+            for (String x : list) {
+                x = x == null ? "" : x.trim();
+                if (!x.isEmpty() && !clean.contains(x)) clean.add(x);
+            }
+        }
+        sp(c).edit().putString("live_src", join(clean)).apply();
+    }
+
+    /** 直播页上次停在哪个分组。 */
+    public static String liveGroup(Context c) {
+        return sp(c).getString("live_group", "");
+    }
+
+    public static void setLiveGroup(Context c, String g) {
+        sp(c).edit().putString("live_group", g == null ? "" : g).apply();
+    }
+
     // ---- 最近搜索 ----
     public static List<String> recent(Context c) {
         List<String> out = new ArrayList<>();

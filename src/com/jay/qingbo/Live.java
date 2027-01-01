@@ -1,0 +1,477 @@
+package com.jay.qingbo;
+
+import android.content.Context;
+import android.util.Log;
+
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.net.Proxy;
+import java.net.URL;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.Enumeration;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.zip.GZIPInputStream;
+
+/**
+ * 直播源：拉多条 m3u、解析、合并去重、断源自动切备用。
+ *
+ * 设计口径：
+ * - 内置源只放"公开维护、能在手机网络直连"的 m3u 地址，失效不影响 App 启动（有缓存兜底）。
+ * - 同一频道在多个源里出现时，不合并成一个，而是按出现顺序记成一串备用地址；
+ *   播放页播不动就自动下一条，用户感觉不到"换台失败"。
+ * - IPv6 字面量地址在本机没有公网 IPv6 时直接丢弃，避免列表里一半频道点了没反应。
+ */
+public final class Live {
+
+    /** 一个直播频道。 */
+    public static final class Ch {
+        public final String name;
+        public final String group;
+        public final String url;
+        public final String logo;
+
+        public Ch(String name, String group, String url, String logo) {
+            this.name = name == null ? "" : name.trim();
+            this.group = group == null ? "其它" : group.trim();
+            this.url = url == null ? "" : url.trim();
+            this.logo = logo == null ? "" : logo.trim();
+        }
+    }
+
+    /**
+     * 内置源：GitHub raw 在国内手机网络基本连不上（443 直接超时，ICMP 却能通），
+     * 所以同一份 m3u 按"先快后慢"排几路镜像，能拿到哪条算哪条；末尾留原址兜底（挂代理时可用）。
+     */
+    public static final String[] BUILTIN = {
+            "https://cdn.jsdelivr.net/gh/vbskycn/iptv@master/tv/iptv4.m3u",
+            "https://gh-proxy.com/https://raw.githubusercontent.com/vbskycn/iptv/master/tv/iptv4.m3u",
+            "https://ghproxy.net/https://raw.githubusercontent.com/vbskycn/iptv/master/tv/iptv4.m3u",
+            "https://raw.githubusercontent.com/vbskycn/iptv/master/tv/iptv4.m3u",
+            "https://cdn.jsdelivr.net/gh/fanmingming/live@main/tv/m3u/ipv6.m3u"
+    };
+
+    private static final String CACHE = "live_source.cache";
+    private static final long TTL = 6L * 60L * 60L * 1000L;
+    private static final String[] GROUP_ORDER = {
+            "央视频道", "卫视频道", "地方频道", "港澳台", "体育", "影视", "纪录", "少儿", "其它"
+    };
+
+    private static final Object LOCK = new Object();
+    private static final List<Ch> LIST = new ArrayList<Ch>();
+    private static final Map<String, List<String>> ALTS = new LinkedHashMap<String, List<String>>();
+    private static volatile long at = 0L;
+    private static volatile String lastError = null;
+
+    private Live() {
+    }
+
+    // ---------------- 对外 ----------------
+
+    public static boolean ready() {
+        synchronized (LOCK) {
+            return !LIST.isEmpty();
+        }
+    }
+
+    public static String lastError() {
+        return lastError;
+    }
+
+    public static List<Ch> channels() {
+        synchronized (LOCK) {
+            return new ArrayList<Ch>(LIST);
+        }
+    }
+
+    public static List<String> groups() {
+        List<String> out = new ArrayList<String>();
+        synchronized (LOCK) {
+            for (String g : GROUP_ORDER) {
+                for (Ch ch : LIST) {
+                    if (g.equals(ch.group)) {
+                        out.add(g);
+                        break;
+                    }
+                }
+            }
+            for (Ch ch : LIST) {
+                if (!out.contains(ch.group)) out.add(ch.group);
+            }
+        }
+        return out;
+    }
+
+    public static List<Ch> groupChannels(String group) {
+        List<Ch> out = new ArrayList<Ch>();
+        synchronized (LOCK) {
+            for (Ch ch : LIST) {
+                if (group == null || group.equals(ch.group)) out.add(ch);
+            }
+        }
+        return out;
+    }
+
+    /** 同名频道的全部可用地址，第一条是主地址；主地址坏了按顺序往下试。 */
+    public static List<String> altsOf(String name) {
+        synchronized (LOCK) {
+            List<String> v = ALTS.get(normKey(name));
+            return v == null ? new ArrayList<String>() : new ArrayList<String>(v);
+        }
+    }
+
+    /**
+     * 跨源对齐用的归一化 key。
+     * 同一家电视台在不同 m3u 里写法差得远（CCTV1 / CCTV-1 / CCTV-1综合 / CCTV-1 高清），
+     * 不归一化就会被当成不同频道，所谓"多源备用"也就串不起来。
+     */
+    public static String normKey(String name) {
+        String s = name == null ? "" : name.trim().toUpperCase();
+        s = s.replace(" ", "").replace("\u3000", "").replace("-", "").replace("_", "");
+        java.util.regex.Matcher m = CCTV.matcher(s);
+        if (m.find()) return "CCTV" + m.group(1);
+        s = s.replaceAll("(高清|超清|标清|蓝光|高清版|HDR|4K|8K|FHD|HD|SD|IPV6|IPV4)$", "");
+        return s;
+    }
+
+    private static final java.util.regex.Pattern CCTV =
+            java.util.regex.Pattern.compile("CCTV(\\d+\\+?)");
+
+    /** 有缓存且没过期就直接用，过期也先用着，后台再刷。 */
+    public static void loadIfNeeded(Context c, Runnable done) {
+        if (ready() && System.currentTimeMillis() - at < TTL) {
+            if (done != null) done.run();
+            return;
+        }
+        load(c, done);
+    }
+
+    public static void load(final Context c, final Runnable done) {
+        final Context app = c.getApplicationContext();
+        new Thread(() -> {
+            try {
+                if (!ready()) readCache(app);
+                refresh(app);
+            } catch (Throwable t) {
+                Log.w("qingbo", "live load failed " + t);
+            }
+            if (done != null) {
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(done);
+            }
+        }).start();
+    }
+
+    // ---------------- 拉源 ----------------
+
+    private static void refresh(Context c) {
+        List<String> src = new ArrayList<String>();
+        for (String s : BUILTIN) src.add(s);
+        for (String s : Prefs.liveSources(c)) {
+            if (s != null && !s.trim().isEmpty() && !src.contains(s.trim())) src.add(s.trim());
+        }
+
+        final boolean v6 = hasIPv6();
+        final List<List<Ch>> parts = Collections.synchronizedList(new ArrayList<List<Ch>>());
+        final CountDownLatch latch = new CountDownLatch(src.size());
+        for (final String s : src) {
+            new Thread(() -> {
+                try {
+                    String body = httpGet(s, 15000);
+                    List<Ch> one = parse(body, v6);
+                    if (!one.isEmpty()) parts.add(one);
+                } catch (Throwable t) {
+                    Log.w("qingbo", "live src fail " + s + " / " + t);
+                } finally {
+                    latch.countDown();
+                }
+            }).start();
+        }
+        try {
+            latch.await(25, TimeUnit.SECONDS);
+        } catch (InterruptedException ignore) {
+        }
+
+        if (parts.isEmpty()) {
+            lastError = "所有直播源都拉不到（检查网络或代理）";
+            return;
+        }
+        merge(parts);
+        lastError = null;
+        writeCache(c);
+    }
+
+    /** 解析 m3u：只认 http/https，rtp/rtmp/udp 这类内网组播地址手机播不了。 */
+    private static List<Ch> parse(String body, boolean v6) {
+        List<Ch> out = new ArrayList<Ch>();
+        if (body == null || body.isEmpty()) return out;
+        String[] lines = body.split("\r?\n");
+        String meta = null;
+        for (int i = 0; i < lines.length; i++) {
+            String ln = lines[i] == null ? "" : lines[i].trim();
+            if (ln.isEmpty()) continue;
+            if (ln.startsWith("#EXTINF")) {
+                meta = ln;
+                continue;
+            }
+            if (ln.startsWith("#")) continue;
+            if (meta == null) continue;
+            String url = ln;
+            String extinf = meta;
+            meta = null;
+            if (!(url.startsWith("http://") || url.startsWith("https://"))) continue;
+            if (!v6 && url.contains("://[")) continue;
+            String name = afterComma(extinf);
+            if (name.isEmpty()) name = attr(extinf, "tvg-name");
+            if (name.isEmpty()) continue;
+            if (name.contains("支持作者") || name.contains("更新时间") || name.contains("公告")) continue;
+            String logo = attr(extinf, "tvg-logo");
+            String g = attr(extinf, "group-title");
+            out.add(new Ch(name, tidyGroup(g, name), url, logo));
+        }
+        return out;
+    }
+
+    private static String afterComma(String extinf) {
+        int i = extinf.lastIndexOf(',');
+        if (i < 0 || i == extinf.length() - 1) return "";
+        return extinf.substring(i + 1).trim();
+    }
+
+    private static String attr(String extinf, String key) {
+        String k = key + "=\"";
+        int i = extinf.indexOf(k);
+        if (i < 0) return "";
+        int s = i + k.length();
+        int e = extinf.indexOf('"', s);
+        if (e <= s) return "";
+        return extinf.substring(s, e).trim();
+    }
+
+    /** 源里 group-title 五花八门，这里统一归到 9 个固定分组，方便上面那排胶囊排版。 */
+    private static String tidyGroup(String raw, String name) {
+        String g = raw == null ? "" : raw;
+        String n = name == null ? "" : name;
+        if (n.contains("CCTV") || n.contains("央视") || n.contains("CGTN") || g.contains("央视")) return "央视频道";
+        if (n.contains("卫视") || g.contains("卫视")) return "卫视频道";
+        if (n.contains("凤凰") || n.contains("TVB") || n.contains("翡翠") || n.contains("澳") || n.contains("港") || n.contains("台视") || n.contains("中视") || n.contains("华视")) return "港澳台";
+        if (n.contains("体育") || g.contains("体育") || n.contains("NBA") || n.contains("足球")) return "体育";
+        if (n.contains("电影") || n.contains("影视") || n.contains("剧场") || g.contains("电影")) return "影视";
+        if (n.contains("纪录") || n.contains("纪实") || n.contains("探索") || g.contains("纪录")) return "纪录";
+        if (n.contains("少儿") || n.contains("卡通") || n.contains("动漫") || g.contains("少儿")) return "少儿";
+        if (g.contains("地方") || g.contains("省内") || g.contains("城市")) return "地方频道";
+        return "其它";
+    }
+
+    private static void merge(List<List<Ch>> parts) {
+        // key -> 代表条目（名字/分组/台标取最先出现的那条），key -> 全部地址
+        final Map<String, Ch> head = new LinkedHashMap<String, Ch>();
+        final Map<String, List<String>> alts = new LinkedHashMap<String, List<String>>();
+        for (List<Ch> part : parts) {
+            for (Ch ch : part) {
+                String k = normKey(ch.name);
+                if (k.isEmpty()) continue;
+                List<String> a = alts.get(k);
+                if (a == null) {
+                    a = new ArrayList<String>();
+                    alts.put(k, a);
+                    head.put(k, ch);
+                }
+                if (!a.contains(ch.url)) a.add(ch.url);
+            }
+        }
+
+        final List<Ch> merged = new ArrayList<Ch>();
+        for (Map.Entry<String, List<String>> e : alts.entrySet()) {
+            List<String> a = e.getValue();
+            // IPv4 优先：带方括号的 IPv6 地址在没有公网 IPv6 的网络上一点就 400，
+            // 把它排到后面，主地址尽量给一条普通 IPv4。
+            List<String> v4 = new ArrayList<String>();
+            List<String> v6 = new ArrayList<String>();
+            for (String u : a) {
+                if (u.contains("://[")) v6.add(u);
+                else v4.add(u);
+            }
+            List<String> ordered = new ArrayList<String>(v4);
+            ordered.addAll(v6);
+            a.clear();
+            a.addAll(ordered);
+            Ch base = head.get(e.getKey());
+            merged.add(new Ch(base.name, base.group, a.get(0), base.logo));
+        }
+
+        synchronized (LOCK) {
+            LIST.clear();
+            LIST.addAll(merged);
+            ALTS.clear();
+            ALTS.putAll(alts);
+            at = System.currentTimeMillis();
+        }
+        Log.i("qingbo", "live merged channels=" + merged.size() + " groups=" + groups().size());
+    }
+
+    // ---------------- 缓存 ----------------
+
+    private static void writeCache(Context c) {
+        synchronized (LOCK) {
+            try {
+                File f = new File(c.getFilesDir(), CACHE);
+                OutputStream os = new FileOutputStream(f);
+                StringBuilder sb = new StringBuilder();
+                sb.append("#").append(at).append('\n');
+                for (Ch ch : LIST) {
+                    sb.append(esc(ch.group)).append('\t').append(esc(ch.name)).append('\t')
+                            .append(esc(ch.url)).append('\t').append(esc(ch.logo)).append('\n');
+                }
+                os.write(sb.toString().getBytes("UTF-8"));
+                os.close();
+            } catch (Throwable t) {
+                Log.w("qingbo", "live cache write fail " + t);
+            }
+        }
+    }
+
+    private static void readCache(Context c) {
+        BufferedReader r = null;
+        try {
+            File f = new File(c.getFilesDir(), CACHE);
+            if (!f.exists()) return;
+            r = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"));
+            String first = r.readLine();
+            if (first == null || !first.startsWith("#")) return;
+            long ts = 0;
+            try {
+                ts = Long.parseLong(first.substring(1));
+            } catch (Throwable ignore) {
+            }
+            List<Ch> one = new ArrayList<Ch>();
+            String ln;
+            while ((ln = r.readLine()) != null) {
+                String[] p = ln.split("\t", -1);
+                if (p.length < 4) continue;
+                Ch ch = new Ch(unesc(p[1]), unesc(p[0]), unesc(p[2]), unesc(p[3]));
+                if (ch.name.isEmpty() || ch.url.isEmpty()) continue;
+                one.add(ch);
+            }
+            if (one.isEmpty()) return;
+            merge(Collections.singletonList(one));
+            synchronized (LOCK) {
+                at = ts;
+            }
+        } catch (Throwable t) {
+            Log.w("qingbo", "live cache read fail " + t);
+        } finally {
+            try {
+                if (r != null) r.close();
+            } catch (Throwable ignore) {
+            }
+        }
+    }
+
+    private static String esc(String s) {
+        if (s == null) return "";
+        return s.replace("\t", " ").replace("\n", " ").replace("\r", " ");
+    }
+
+    private static String unesc(String s) {
+        return s == null ? "" : s;
+    }
+
+    // ---------------- 网络 ----------------
+
+    private static String httpGet(String url, int timeoutMs) throws Exception {
+        HttpURLConnection conn = null;
+        try {
+            URL u = new URL(url);
+            Proxy p = Net.proxyOrNull();
+            conn = p == null ? (HttpURLConnection) u.openConnection() : (HttpURLConnection) u.openConnection(p);
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestProperty("User-Agent", Net.UA);
+            conn.setRequestProperty("Accept-Encoding", "gzip");
+            int code = conn.getResponseCode();
+            if (code / 100 != 2) throw new IllegalStateException("HTTP " + code);
+            InputStream in = conn.getInputStream();
+            if ("gzip".equalsIgnoreCase(conn.getContentEncoding())) in = new GZIPInputStream(in);
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            int total = 0;
+            while ((n = in.read(buf)) > 0) {
+                bo.write(buf, 0, n);
+                total += n;
+                if (total > 8 * 1024 * 1024) break;
+            }
+            in.close();
+            return new String(bo.toByteArray(), "UTF-8");
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    /** 本机有没有公网 IPv6：没有就别把 [2409:...] 这类频道列出来骗人点。 */
+    private static boolean hasIPv6() {
+        try {
+            Enumeration<NetworkInterface> nis = NetworkInterface.getNetworkInterfaces();
+            while (nis != null && nis.hasMoreElements()) {
+                NetworkInterface ni = nis.nextElement();
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                Enumeration<InetAddress> as = ni.getInetAddresses();
+                while (as.hasMoreElements()) {
+                    InetAddress a = as.nextElement();
+                    if (a instanceof Inet6Address && !a.isLoopbackAddress() && !a.isLinkLocalAddress()) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignore) {
+        }
+        return false;
+    }
+
+    /** 分组排序（给 UI 用）。 */
+    public static Comparator<Ch> byName() {
+        return new Comparator<Ch>() {
+            @Override
+            public int compare(Ch a, Ch b) {
+                return a.name.compareTo(b.name);
+            }
+        };
+    }
+
+    /** 有没有 Inet4 地址（用于判断 IPv4 源是否有戏）。 */
+    public static boolean hasIPv4() {
+        try {
+            Enumeration<NetworkInterface> nis = NetworkInterface.getNetworkInterfaces();
+            while (nis != null && nis.hasMoreElements()) {
+                NetworkInterface ni = nis.nextElement();
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                Enumeration<InetAddress> as = ni.getInetAddresses();
+                while (as.hasMoreElements()) {
+                    if (as.nextElement() instanceof Inet4Address) return true;
+                }
+            }
+        } catch (Throwable ignore) {
+        }
+        return true;
+    }
+}

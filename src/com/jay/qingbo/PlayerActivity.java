@@ -25,6 +25,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 import android.widget.FrameLayout;
 import android.view.ViewGroup;
+import android.util.Log;
 
 import com.google.android.exoplayer2.C;
 import com.google.android.exoplayer2.ExoPlayer;
@@ -67,6 +68,10 @@ public class PlayerActivity extends Activity {
     private String playUrl, realUrl;
     private Site.Detail detailCache;
     private boolean switchingLine;
+    /** 直播：直接把频道的直链交给播放器，不走站点解析，也没有选集。 */
+    private boolean liveIn = false;
+    private String[] liveAlt = new String[0];
+    private final java.util.HashSet<String> triedLive = new java.util.HashSet<String>();
     private long startPos = 0;
     private boolean dragging = false, resolving = false, full = false;
     private int errRetried = 0;
@@ -117,8 +122,8 @@ public class PlayerActivity extends Activity {
                     seek.setMax((int) Math.min(dur, Integer.MAX_VALUE));
                     seek.setProgress((int) player.getCurrentPosition());
                 }
-                tvCur.setText(fmt(player.getCurrentPosition()));
-                tvDur.setText(dur > 0 ? fmt(dur) : "--:--");
+                tvCur.setText(liveIn ? "LIVE" : fmt(player.getCurrentPosition()));
+                tvDur.setText(liveIn ? "直播" : (dur > 0 ? fmt(dur) : "--:--"));
             }
             ui.postDelayed(this, 500);
         }
@@ -190,6 +195,9 @@ public class PlayerActivity extends Activity {
         uaExtra = getIntent().getStringExtra("ua");
         String[] alt = getIntent().getStringArrayExtra("altNames");
         if (alt != null) altNames = alt;
+        liveIn = getIntent().getBooleanExtra("live", false);
+        String[] liveAlts = getIntent().getStringArrayExtra("alts");
+        if (liveAlts != null) liveAlt = liveAlts;
 
         applyVideoSize();
         sheet.post(this::applyVideoSize);
@@ -205,6 +213,15 @@ public class PlayerActivity extends Activity {
         btnLine.setOnClickListener(v -> pickLine());
         btnLine.setOnLongClickListener(v -> { pickLineWithProbe(); return true; });
         refreshLineChip();
+        if (liveIn) {
+            // 直播没有选集、也没有"线路"概念（同名频道不同源由播放器自己切）：
+            // 选集条和线路胶囊一起收掉，进度条锁死，右边只留"直播"两个字。
+            epsBar.setVisibility(View.GONE);
+            btnLine.setVisibility(View.GONE);
+            findViewById(R.id.btn_eps).setVisibility(View.GONE);
+            seek.setEnabled(false);
+            tvDur.setText("直播");
+        }
 
         playBtn.setOnClickListener(v -> {
             if (player == null) {
@@ -419,8 +436,10 @@ public class PlayerActivity extends Activity {
 
     private void updateTitle() {
         String lab = index < labels.length ? labels[index] : "";
-        tvTitle.setText(titleIn + (lab.isEmpty() ? "" : " · " + lab));
-        tvTop.setText(titleIn + (lab.isEmpty() ? "" : " · " + lab));
+        String t = titleIn + (lab.isEmpty() ? "" : " · " + lab);
+        if (liveIn) t = titleIn + " · 直播";
+        tvTitle.setText(t);
+        tvTop.setText(t);
     }
 
     private void buildEpsBar() {
@@ -614,6 +633,16 @@ public class PlayerActivity extends Activity {
     /** 播放页 -> 明文 m3u8，再交给 ExoPlayer。 */
     private void resolutionAndPlay() {
         if (resolving) return;
+        if (liveIn) {
+            // 直播源就是直链，跳过站点解析，省掉一次网络往返
+            if (player != null) {
+                player.release();
+                player = null;
+            }
+            tvTip.setText("正在连接直播…");
+            startPlay(playUrl);
+            return;
+        }
         resolving = true;
         tvTip.setText("解析线路…");
         if (player != null) {
@@ -669,6 +698,10 @@ public class PlayerActivity extends Activity {
 
     /** 线路故障自动切换：报错/取不到地址时，按线路顺序自动试下一条，成功就原地续播。 */
     private void autoSwitchLine(String why) {
+        if (liveIn) {
+            autoSwitchLive(why);
+            return;
+        }
         if (altNames.length <= 1) {
             tvTip.setText(why + "\n换条线路或点右上角外部播放");
             return;
@@ -685,6 +718,30 @@ public class PlayerActivity extends Activity {
         tvTip.setText(why + "，自动换到 " + next + " …");
         Toast.makeText(this, "线路故障，自动切到 " + next, Toast.LENGTH_SHORT).show();
         switchToLine(next, true);
+    }
+
+    /** 直播断源：同名频道在别的 m3u 里还有地址就自动换上去，用户不用回列表重选。 */
+    private void autoSwitchLive(String why) {
+        triedLive.add(playUrl);
+        String next = null;
+        for (String u : liveAlt) {
+            if (u != null && !u.isEmpty() && !triedLive.contains(u)) {
+                next = u;
+                break;
+            }
+        }
+        if (next == null) {
+            tvTip.setText(why + "\n这个频道的备用源都试过了\n点右上角外部播放试试");
+            return;
+        }
+        tvTip.setText(why + "，自动换备用源…");
+        Toast.makeText(this, "这条源播不了，自动换备用源", Toast.LENGTH_SHORT).show();
+        playUrl = next;
+        if (player != null) {
+            player.release();
+            player = null;
+        }
+        startPlay(next);
     }
 
     /** 长按胶囊：并行测这部剧每条线路（都用当前这一集），按"能不能用 + 多久"排序再列出来。 */
@@ -908,6 +965,7 @@ public class PlayerActivity extends Activity {
             ui.post(() -> {
                 switchingLine = false;
                 if (fr == null || fr.isEmpty()) {
+                    Log.w("qingbo", "switch failed " + name + " / " + fe);
                     // 手动点的线路坏了也照样往下自动找，别把用户卡在坏线路上
                     triedLines.add(name);
                     autoSwitchLine(name + " 这条线路取不到地址");
@@ -946,11 +1004,15 @@ public class PlayerActivity extends Activity {
     }
 
     private void startPlay(String url) {
+        Log.i("qingbo", "startPlay url=" + url + " line=" + lineName + " live=" + liveIn);
         trustAll();
+        // 提速第一刀：超时别开得太松。点播给宽一点扛突发，直播必须快失败快换源。
+        int connMs = liveIn ? 8000 : 12000;
+        int readMs = liveIn ? 15000 : 20000;
         DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory()
                 .setUserAgent(Net.UA)
-                .setConnectTimeoutMs(15000)
-                .setReadTimeoutMs(25000)
+                .setConnectTimeoutMs(connMs)
+                .setReadTimeoutMs(readMs)
                 .setAllowCrossProtocolRedirects(true);
         if ((ref != null && !ref.isEmpty()) || (origin != null && !origin.isEmpty())) {
             java.util.Map<String, String> h = new java.util.HashMap<String, String>();
@@ -964,7 +1026,9 @@ public class PlayerActivity extends Activity {
         // 站点的 HLS 走网关自签证书，系统信任链不认，
         // 所以这里必须显式走 HlsMediaSource，且媒体请求放行该证书，否则 m3u8 会被当普通文件读。
         // 外面再套一层 SimpleCache（边下边存，1.2G LRU），和原版 exo-video-cache 一个路子。
-        com.google.android.exoplayer2.upstream.DataSource.Factory ds = PlayCache.factory(this, http);
+        // 直播例外：边看边写盘只会白占空间，直接裸请求，少一层 IO 也就快一点。
+        com.google.android.exoplayer2.upstream.DataSource.Factory ds =
+                liveIn ? http : PlayCache.factory(this, http);
         MediaSource ms;
         if (url.contains(".m3u8")) {
             ms = new HlsMediaSource.Factory(ds).createMediaSource(MediaItem.fromUri(url));
@@ -972,7 +1036,16 @@ public class PlayerActivity extends Activity {
             ms = new ProgressiveMediaSource.Factory(ds).createMediaSource(MediaItem.fromUri(url));
         }
 
-        player = new ExoPlayer.Builder(this).build();
+        // 提速第二刀：缓冲窗口收紧。默认要攒 2.5 秒才起播，这里直播 0.8 秒、点播 2 秒就出画面。
+        com.google.android.exoplayer2.DefaultLoadControl lc =
+                new com.google.android.exoplayer2.DefaultLoadControl.Builder()
+                        .setBufferDurationsMs(liveIn ? 6000 : 12000,
+                                liveIn ? 30000 : 45000,
+                                liveIn ? 800 : 2000,
+                                liveIn ? 2000 : 4000)
+                        .setTargetBufferBytes(liveIn ? 8 * 1024 * 1024 : 24 * 1024 * 1024)
+                        .build();
+        player = new ExoPlayer.Builder(this).setLoadControl(lc).build();
         player.setVideoScalingMode(C.VIDEO_SCALING_MODE_SCALE_TO_FIT);
         player.setVideoSurfaceView(surface);
         player.setPlaybackSpeed(speeds[speedIdx]);
@@ -1008,11 +1081,14 @@ public class PlayerActivity extends Activity {
                     for (int i = 0; i < g.length; i++) {
                         com.google.android.exoplayer2.Format f = g.getTrackFormat(i);
                         String mime = f.sampleMimeType == null ? "" : f.sampleMimeType;
+                        Log.i("qingbo", "SUB# " + i + " lang=" + f.language + " label=" + f.label
+                                + " mime=" + mime + " selected=" + g.isTrackSelected(i));
                         // HLS 自带的 cea-608 是个空伪轨，不能拿它当"有字幕"
                         if (mime.startsWith("application/cea") || mime.startsWith("text/cea")) continue;
                         has = true;
                     }
                 }
+                Log.i("qingbo", "SUB available=" + has);
                 subAvail = has;
                 if (btnSub != null) btnSub.setVisibility(has ? View.VISIBLE : View.GONE);
             }
@@ -1030,6 +1106,8 @@ public class PlayerActivity extends Activity {
             @Override public void onPlayerError(PlaybackException e) {
                 Throwable c = e.getCause();
                 String why = c == null ? e.getErrorCodeName() : c.getClass().getSimpleName();
+                Log.w("qingbo", "play err " + e.getErrorCodeName() + " / " + why + " / " + url
+                        + (c == null ? "" : " / " + c.getMessage()));
                 playBtn.setImageResource(R.drawable.ic_play);
                 autoSwitchLine("播放出错（" + e.getErrorCodeName() + "）");
             }
@@ -1062,6 +1140,7 @@ public class PlayerActivity extends Activity {
                         public boolean verify(String h, javax.net.ssl.SSLSession s) { return true; }
                     });
         } catch (Throwable e) {
+            Log.w("qingbo", "trustAll failed " + e);
         }
     }
 

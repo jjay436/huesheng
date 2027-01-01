@@ -1,8 +1,10 @@
 package com.jay.qingbo;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -15,6 +17,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -150,7 +153,7 @@ public class HomeActivity extends Activity {
         if (tb >= 0 && tb < Site.TOP_TABS.length) topTab = tb;
         int pg = in.getIntExtra("page", 0);
         if (pg < 0 || pg > 3) pg = 0;
-        if (in.getIntExtra("disc", -1) >= 0) discTab = Math.max(0, Math.min(3, in.getIntExtra("disc", 0)));
+        if (in.getIntExtra("disc", -1) >= 0) discTab = Math.max(0, Math.min(4, in.getIntExtra("disc", 0)));
         setPage(pg);
     }
 
@@ -554,6 +557,236 @@ public class HomeActivity extends Activity {
         boolean loading = false;
         java.util.Set<String> ids = new java.util.HashSet<>();
         Cond valid;
+    }
+
+    // ===================== 直播（发现页内，方案 B） =====================
+
+    /** 分组胶囊 + 三列台标宫格。首次进来只拉一次源，之后走 6 小时缓存。 */
+    private void liveBoard(final LinearLayout body) {
+        body.removeAllViews();
+        final LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        body.addView(col, new LinearLayout.LayoutParams(-1, -2));
+
+        final LinearLayout pills = new LinearLayout(this);
+        pills.setOrientation(LinearLayout.HORIZONTAL);
+        HorizontalScrollView hs = new HorizontalScrollView(this);
+        hs.setHorizontalScrollBarEnabled(false);
+        hs.addView(pills, new FrameLayout.LayoutParams(-2, -1));
+        LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(-1, -2);
+        hp.topMargin = Ui.dp(this, 6);
+        col.addView(hs, hp);
+
+        final LinearLayout grid = new LinearLayout(this);
+        grid.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams gp = new LinearLayout.LayoutParams(-1, -2);
+        gp.topMargin = Ui.dp(this, 10);
+        col.addView(grid, gp);
+
+        final String[] cur = {Prefs.liveGroup(this)};
+        final Runnable[] paint = new Runnable[1];
+        paint[0] = () -> {
+            pills.removeAllViews();
+            grid.removeAllViews();
+            List<String> gs = Live.groups();
+            if (gs.isEmpty()) {
+                pills.addView(srcPill(), new LinearLayout.LayoutParams(-2, -2));
+                liveTip(grid, Live.ready() ? "这个源解析出来是空的" : "正在拉取直播源…");
+                return;
+            }
+            if (cur[0] == null || !gs.contains(cur[0])) cur[0] = gs.get(0);
+
+            for (final String g : gs) {
+                boolean on = g.equals(cur[0]);
+                TextView t = Ui.label(this, g, 14, on ? Ui.TEXT : 0xFFBFBFC6, on);
+                t.setPadding(Ui.dp(this, 13), Ui.dp(this, 7), Ui.dp(this, 13), Ui.dp(this, 7));
+                t.setBackground(Ui.round(this, on ? 0x3DFFFFFF : 0x14FFFFFF, 14));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+                lp.rightMargin = Ui.dp(this, 7);
+                t.setOnClickListener(v -> {
+                    cur[0] = g;
+                    Prefs.setLiveGroup(this, g);
+                    paint[0].run();
+                });
+                pills.addView(t, lp);
+            }
+            TextView more = srcPill();
+            pills.addView(more, new LinearLayout.LayoutParams(-2, -2));
+
+            List<Live.Ch> list = Live.groupChannels(cur[0]);
+            if (list.isEmpty()) {
+                liveTip(grid, "这个分组没有频道");
+                return;
+            }
+            LinearLayout row = null;
+            for (int i = 0; i < list.size(); i++) {
+                if (i % 3 == 0) {
+                    row = new LinearLayout(this);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-1, -2);
+                    rp.bottomMargin = Ui.dp(this, 8);
+                    grid.addView(row, rp);
+                }
+                LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(0, -2, 1f);
+                if (i % 3 != 0) cp.leftMargin = Ui.dp(this, 8);
+                row.addView(liveCell(list.get(i)), cp);
+            }
+            int rest = (3 - list.size() % 3) % 3;
+            for (int i = 0; i < rest; i++) {
+                View blank = new View(this);
+                LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(0, 1, 1f);
+                cp.leftMargin = Ui.dp(this, 8);
+                row.addView(blank, cp);
+            }
+        };
+
+        paint[0].run();
+        Live.loadIfNeeded(this, new Runnable() {
+            @Override
+            public void run() {
+                if (!Live.ready()) {
+                    grid.removeAllViews();
+                    liveTip(grid, Live.lastError() == null ? "直播源是空的，点「源 +」换一个地址" : Live.lastError());
+                    return;
+                }
+                paint[0].run();
+            }
+        });
+    }
+
+    /** 分组行末尾那颗「源 +」：随时能换/加自定义 m3u，哪怕当前一条源都没拉到。 */
+    private TextView srcPill() {
+        TextView more = Ui.label(this, "源 +", 14, Ui.ACCENT, true);
+        more.setPadding(Ui.dp(this, 13), Ui.dp(this, 7), Ui.dp(this, 13), Ui.dp(this, 7));
+        more.setBackground(Ui.round(this, 0x1FFFFFFF, 14));
+        more.setOnClickListener(v -> editLiveSource());
+        return more;
+    }
+
+    private void liveTip(LinearLayout grid, String msg) {        TextView t = Ui.label(this, msg, 14, Ui.SUB, false);
+        t.setPadding(Ui.dp(this, 4), Ui.dp(this, 22), Ui.dp(this, 4), Ui.dp(this, 22));
+        grid.addView(t, new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    /** 单个台：台标 + 名称，点一下进直播播放。 */
+    private View liveCell(final Live.Ch ch) {
+        LinearLayout cell = new LinearLayout(this);
+        cell.setOrientation(LinearLayout.VERTICAL);
+        cell.setPadding(Ui.dp(this, 5), Ui.dp(this, 5), Ui.dp(this, 5), Ui.dp(this, 7));
+        cell.setBackground(Ui.round(this, Ui.CARD, 12));
+
+        FrameLayout box = new FrameLayout(this);
+        TextView ph = Ui.label(this, abbr(ch.name), 17, 0xFFEFEFF4, true);
+        ph.setGravity(Gravity.CENTER);
+        ph.setBackground(Ui.round(this, tintOf(ch.name), 9));
+        box.addView(ph, new FrameLayout.LayoutParams(-1, -1));
+        final ImageView iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        iv.setVisibility(View.GONE);
+        box.addView(iv, new FrameLayout.LayoutParams(-1, -1));
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(-1, Ui.dp(this, 66));
+        cell.addView(box, bp);
+
+        TextView nm = Ui.label(this, ch.name, 11, Ui.SUB, false);
+        nm.setGravity(Gravity.CENTER);
+        nm.setSingleLine(true);
+        nm.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(-1, -2);
+        np.topMargin = Ui.dp(this, 5);
+        cell.addView(nm, np);
+
+        cell.setOnClickListener(v -> playLive(ch));
+
+        if (ch.logo != null && !ch.logo.isEmpty()) {
+            pool.execute(() -> {
+                Bitmap b = null;
+                try {
+                    b = Net.image(ch.logo, Ui.dp(this, 140));
+                } catch (Throwable ignore) {
+                }
+                final Bitmap fb = b;
+                if (fb == null) return;
+                runOnUiThread(() -> {
+                    iv.setImageBitmap(fb);
+                    iv.setVisibility(View.VISIBLE);
+                });
+            });
+        }
+        return cell;
+    }
+
+    /** 起播：把同名频道的其它源地址一起带进播放页，播不动自动换下一条。 */
+    private void playLive(Live.Ch ch) {
+        List<String> alt = Live.altsOf(ch.name);
+        if (alt.isEmpty()) alt.add(ch.url);
+        Intent in = new Intent(this, PlayerActivity.class);
+        in.putExtra("play", ch.url);
+        in.putExtra("title", ch.name);
+        in.putExtra("live", true);
+        in.putExtra("line", "直播");
+        in.putExtra("alts", alt.toArray(new String[0]));
+        startActivity(in);
+    }
+
+    /** 「源 +」：自定义 m3u 地址，一行一个，留空则只用内置源。 */
+    private void editLiveSource() {
+        final EditText et = new EditText(this);
+        et.setTextColor(Ui.TEXT);
+        et.setTextSize(13);
+        et.setHint("https://.../xxx.m3u  一行一个");
+        et.setHintTextColor(Ui.DIM);
+        et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        StringBuilder sb = new StringBuilder();
+        for (String s : Prefs.liveSources(this)) {
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(s);
+        }
+        et.setText(sb.toString());
+        int pad = Ui.dp(this, 16);
+        FrameLayout box = new FrameLayout(this);
+        box.setPadding(pad, Ui.dp(this, 8), pad, 0);
+        box.addView(et, new FrameLayout.LayoutParams(-1, -2));
+
+        new AlertDialog.Builder(this)
+                .setTitle("自定义直播源")
+                .setView(box)
+                .setPositiveButton("保存并刷新", (d, w) -> {
+                    List<String> list = new ArrayList<>();
+                    for (String x : et.getText().toString().split("\n")) {
+                        x = x.trim();
+                        if (!x.isEmpty()) list.add(x);
+                    }
+                    Prefs.setLiveSources(this, list);
+                    toast("正在刷新直播源…");
+                    Live.load(this, () -> setDisc(4));
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private String abbr(String name) {
+        if (name == null || name.isEmpty()) return "TV";
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?i)CCTV[- ]?(\\d+\\+?)").matcher(name);
+        if (m.find()) return "C" + m.group(1);
+        String s = name.replaceAll("[^0-9A-Za-z\\u4e00-\\u9fa5]", "");
+        if (s.isEmpty()) return "TV";
+        return s.length() > 2 ? s.substring(0, 2) : s;
+    }
+
+    private int tintOf(String name) {
+        int[] pal = {0xFF243040, 0xFF33261F, 0xFF1F3330, 0xFF2C2440, 0xFF3A2A2A, 0xFF20303A};
+        int h = name == null ? 0 : name.hashCode();
+        return pal[Math.abs(h) % pal.length];
+    }
+
+    private void setDisc(int idx) {
+        page = 1;
+        discTab = idx;
+        setPage(1);
+    }
+
+    private void toast(String msg) {
+        android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_SHORT).show();
     }
 
     private void mountFeed(LinearLayout holder, ScrollView sc, String title, String[] chain,
@@ -1101,7 +1334,7 @@ public class HomeActivity extends Activity {
         head.setBackground(gradientBox());
         discCol.addView(head, new LinearLayout.LayoutParams(-1, Ui.dp(this, 154)));
 
-        String[] en = {"NOW SHOWING", "NETFLIX", "COLLECTIONS", "RANKING"};
+        String[] en = {"NOW SHOWING", "NETFLIX", "COLLECTIONS", "RANKING", "LIVE TV"};
         TextView word = Ui.label(this, en[discTab], 26, 0x1FFFFFFF, true);
         FrameLayout.LayoutParams wlp = new FrameLayout.LayoutParams(-2, -2);
         wlp.leftMargin = Ui.dp(this, 16);
@@ -1116,7 +1349,7 @@ public class HomeActivity extends Activity {
         plp.gravity = Gravity.BOTTOM;
         head.addView(pills, plp);
 
-        String[] names = {"上映表", "Netflix", "专题", "排行榜"};
+        String[] names = {"上映表", "Netflix", "专题", "排行榜", "直播"};
         for (int i = 0; i < names.length; i++) {
             final int idx = i;
             TextView t = Ui.label(this, names[i], 15, idx == discTab ? Ui.TEXT : 0xFFD0D0D6, idx == discTab);
@@ -1137,6 +1370,10 @@ public class HomeActivity extends Activity {
         loading(body);
         if (discScroll != null) discScroll.post(() -> discScroll.scrollTo(0, 0));
 
+        if (discTab == 4) {                       // 直播：分组胶囊 + 台标宫格
+            liveBoard(body);
+            return;
+        }
         if (discTab == 0) {                       // 上映表：按首映日期排月份
             upcomingBoard(body);
             return;
