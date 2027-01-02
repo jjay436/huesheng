@@ -94,10 +94,21 @@ public final class Live {
             "https://cdn.jsdelivr.net/gh/fanmingming/live@main/tv/m3u/ipv6.m3u"
     };
 
+    /**
+     * 平台类「一起看」轮播源：虎牙 / 斗鱼把一批电影、剧集、动漫做成 24 小时轮播台。
+     * 这两个文件每条都是 302 跳转地址（跟到底就是 flv/hls 直播流），ExoPlayer 能直接跟。
+     * 只取 group-title=「一起看」的那些，各留 PLATFORM_KEEP 条，避免一次塞进来上千个。
+     */
+    private static final String[] PLATFORM = {
+            "https://peterhchina.github.io/iptv/huyayqk.m3u",
+            "https://peterhchina.github.io/iptv/douyuyqk.m3u"
+    };
+    private static final int PLATFORM_KEEP = 12;
+
     private static final String CACHE = "live_source.cache";
     private static final long TTL = 6L * 60L * 60L * 1000L;
     private static final String[] GROUP_ORDER = {
-            "央视频道", "卫视频道", "地方频道", "港澳台", "体育", "影视", "纪录", "少儿", "其它"
+            "央视频道", "卫视频道", "地方频道", "港澳台", "体育", "影视", "纪录", "少儿", "平台", "其它"
     };
 
     /**
@@ -455,7 +466,21 @@ public final class Live {
 
         final boolean v6 = hasIPv6();
         final List<List<Ch>> parts = Collections.synchronizedList(new ArrayList<List<Ch>>());
-        final CountDownLatch latch = new CountDownLatch(src.size());
+        final List<Ch> plat = Collections.synchronizedList(new ArrayList<Ch>());
+        final CountDownLatch latch = new CountDownLatch(src.size() + PLATFORM.length);
+        // 平台类「一起看」源跟电视台同一批并发去拉，单独归到「平台」组，不混进电视台那 9 组
+        for (final String s : PLATFORM) {
+            new Thread(() -> {
+                try {
+                    String body = httpGet(s, 15000);
+                    plat.addAll(parsePlatform(body));
+                } catch (Throwable t) {
+                    Log.w("qingbo", "live plat fail " + s + " / " + t);
+                } finally {
+                    latch.countDown();
+                }
+            }).start();
+        }
         for (final String s : src) {
             new Thread(() -> {
                 try {
@@ -474,13 +499,68 @@ public final class Live {
         } catch (InterruptedException ignore) {
         }
 
-        if (parts.isEmpty()) {
+        if (parts.isEmpty() && plat.isEmpty()) {
             lastError = "所有直播源都拉不到（检查网络或代理）";
             return;
         }
-        merge(parts);
+        if (!parts.isEmpty()) merge(parts);
+        else merge(new ArrayList<List<Ch>>());
+        appendPlatform(plat);
         lastError = null;
         writeCache(c);
+    }
+
+    /**
+     * 解析平台「一起看」源：只要 group-title 是「一起看」的那些，名字前挂平台名，
+     * 每个源最多留 PLATFORM_KEEP 条，全部落到「平台」组。
+     */
+    private static List<Ch> parsePlatform(String body) {
+        List<Ch> out = new ArrayList<Ch>();
+        if (body == null || body.isEmpty()) return out;
+        String[] lines = body.split("\r?\n");
+        String meta = null;
+        for (int i = 0; i < lines.length && out.size() < PLATFORM_KEEP; i++) {
+            String ln = lines[i] == null ? "" : lines[i].trim();
+            if (ln.isEmpty()) continue;
+            if (ln.startsWith("#EXTINF")) {
+                meta = ln;
+                continue;
+            }
+            if (ln.startsWith("#")) continue;
+            if (meta == null) continue;
+            String url = ln;
+            String extinf = meta;
+            meta = null;
+            if (!(url.startsWith("http://") || url.startsWith("https://"))) continue;
+            String g = attr(extinf, "group-title");
+            if (g == null || !g.contains("一起看")) continue;
+            String name = afterComma(extinf);
+            if (name.isEmpty()) name = attr(extinf, "tvg-name");
+            if (name.isEmpty()) continue;
+            if (TS_NAME.matcher(name).matches()) continue;
+            String tag = url.contains("douyu") ? "斗鱼" : (url.contains("huya") ? "虎牙" : "一起看");
+            out.add(new Ch(tag + "·" + name, "平台", url, attr(extinf, "tvg-logo")));
+        }
+        return out;
+    }
+
+    /** 把平台频道并进电视台列表末尾（同名去重），分组固定「平台」。 */
+    private static void appendPlatform(List<Ch> plat) {
+        if (plat == null || plat.isEmpty()) return;
+        synchronized (LOCK) {
+            Map<String, Ch> seen = new LinkedHashMap<String, Ch>();
+            for (Ch ch : TV) seen.put(ch.key(), ch);
+            for (Ch ch : plat) {
+                String k = ch.key();
+                if (k.isEmpty() || seen.containsKey(k)) continue;
+                seen.put(k, ch);
+                TV.add(ch);
+                List<String> a = new ArrayList<String>();
+                if (!ch.url.isEmpty()) a.add(ch.url);
+                ALTS.put(k, a);
+            }
+        }
+        Log.i("qingbo", "live platform added=" + plat.size());
     }
 
     /** 解析 m3u：只认 http/https，rtp/rtmp/udp 这类内网组播地址手机播不了。 */

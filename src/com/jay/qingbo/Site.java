@@ -587,10 +587,15 @@ public final class Site {
      * 上映表的数据池：站点没有现成的「即将上映」专题，就把近三年的院线年度专题合起来当候选池，
      * 再由上层用详情页的首映日期自己切「即将上映 / 正在热映」两段。合并去重后条目比单一专题多一倍。
      */
+    /**
+     * 上映表候选池：三个院线专题是「策展种子」，后面再接电影频道首页——
+     * 那一页天天在变，新定档的片不用等我们改这张表就会自己进来。
+     */
     public static final String[] UPCOMING_SOURCES = {
             "/topic/detail/900-.html",   // 2027 院线
             "/topic/detail/646-.html",   // 2026 院线
-            "/topic/detail/532-.html"    // 2025 院线
+            "/topic/detail/532-.html",   // 2025 院线
+            "/channel/1.html"            // 电影频道首页：新片自动滚进来
     };
 
     private static List<Item> upCache;

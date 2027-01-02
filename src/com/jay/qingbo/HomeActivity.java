@@ -728,22 +728,26 @@ public class HomeActivity extends Activity {
         body.removeAllViews();
         final LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 18));
+        col.setPadding(Ui.dp(this, 14), Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 18));
         body.addView(col, new LinearLayout.LayoutParams(-1, -2));
+
+        // 顶部一条统计：B 站直播页也是先给「正在直播 N 人」这类信息，再往下才是分区和卡片
+        final TextView stat = Ui.label(this, "正在拉取 B 站直播间…", 13, Ui.TEXT, true);
+        col.addView(stat);
 
         final LinearLayout pills = new LinearLayout(this);
         pills.setOrientation(LinearLayout.HORIZONTAL);
-        HorizontalScrollView hs = new HorizontalScrollView(this);
+        final HorizontalScrollView hs = new HorizontalScrollView(this);
         hs.setHorizontalScrollBarEnabled(false);
         hs.addView(pills, new FrameLayout.LayoutParams(-2, -1));
-        LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(-1, -2);
-        hp.topMargin = Ui.dp(this, 6);
-        col.addView(hs, hp);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(-1, -2);
+        hlp.topMargin = Ui.dp(this, 10);
+        col.addView(hs, hlp);
 
         final LinearLayout grid = new LinearLayout(this);
         grid.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams gp = new LinearLayout.LayoutParams(-1, -2);
-        gp.topMargin = Ui.dp(this, 10);
+        gp.topMargin = Ui.dp(this, 12);
         col.addView(grid, gp);
 
         final Runnable[] paint = new Runnable[1];
@@ -752,19 +756,24 @@ public class HomeActivity extends Activity {
             grid.removeAllViews();
             List<String> gs = Live.biliGroups();
             if (gs.isEmpty()) {
+                stat.setText("B 站直播间");
                 liveTip(grid, Bili.lastError() == null ? "正在拉取 B 站直播间…" : Bili.lastError());
                 return;
             }
             if (biliGroup == null || !gs.contains(biliGroup)) biliGroup = gs.get(0);
+            List<Live.Ch> list = Live.biliChannels(biliGroup);
+            stat.setText(list.size() + " 个直播间正在播 · " + gs.size() + " 个分区");
 
+            // 分区胶囊：选中态用主题橙红实心，跟 B 站那排分类 tab 一个位置、一个作用
             final TextView[] keep = new TextView[1];
             for (final String g : gs) {
                 boolean on = g.equals(biliGroup);
-                TextView t = Ui.label(this, g, 14, on ? Ui.TEXT : 0xFFBFBFC6, on);
-                t.setPadding(Ui.dp(this, 13), Ui.dp(this, 7), Ui.dp(this, 13), Ui.dp(this, 7));
-                t.setBackground(Ui.round(this, on ? 0x3DFFFFFF : 0x14FFFFFF, 14));
+                String shown = g.replace("B站·", "");   // 胶囊只留分区名，不重复写「B站·」
+                TextView t = Ui.label(this, shown, 14, on ? 0xFF141418 : 0xFFBFBFC6, on);
+                t.setPadding(Ui.dp(this, 13), Ui.dp(this, 6), Ui.dp(this, 13), Ui.dp(this, 6));
+                t.setBackground(Ui.round(this, on ? 0xFFF2622E : 0xFF1B1B1F, 15));
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
-                lp.rightMargin = Ui.dp(this, 7);
+                lp.rightMargin = Ui.dp(this, 8);
                 t.setOnClickListener(v -> {
                     biliGroup = g;
                     paint[0].run();
@@ -777,30 +786,25 @@ public class HomeActivity extends Activity {
                 hs.post(() -> hs.smoothScrollTo(Math.max(0, kt.getLeft() - Ui.dp(this, 12)), 0));
             }
 
-            List<Live.Ch> list = Live.biliChannels(biliGroup);
             if (list.isEmpty()) {
                 liveTip(grid, "这个分区现在没人在播");
                 return;
             }
+            // 双列大卡：跟 B 站直播页一致（16:9 封面 + 左下人气 + 右下分区 + 标题 + 主播行）
+            int gap = Ui.dp(this, 10);
+            int w = (getResources().getDisplayMetrics().widthPixels - Ui.dp(this, 28) - gap) / 2;
             LinearLayout row = null;
             for (int i = 0; i < list.size(); i++) {
-                if (i % 3 == 0) {
+                if (i % 2 == 0) {
                     row = new LinearLayout(this);
                     row.setOrientation(LinearLayout.HORIZONTAL);
                     LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-1, -2);
-                    rp.bottomMargin = Ui.dp(this, 8);
+                    rp.bottomMargin = Ui.dp(this, 16);
                     grid.addView(row, rp);
                 }
-                LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(0, -2, 1f);
-                if (i % 3 != 0) cp.leftMargin = Ui.dp(this, 8);
-                row.addView(liveCell(list.get(i)), cp);
-            }
-            int rest = (3 - list.size() % 3) % 3;
-            for (int i = 0; i < rest; i++) {
-                View blank = new View(this);
-                LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(0, 1, 1f);
-                cp.leftMargin = Ui.dp(this, 8);
-                row.addView(blank, cp);
+                LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(w, -2);
+                if (i % 2 == 0) cp.rightMargin = gap;
+                row.addView(biliCard(list.get(i), w), cp);
             }
         };
 
@@ -812,6 +816,78 @@ public class HomeActivity extends Activity {
                 paint[0].run();
             }
         });
+    }
+
+    /** 一张 B 站直播卡：16:9 封面 + 左下人气 + 右下分区 + 标题 + 主播行。 */
+    private View biliCard(final Live.Ch ch, int w) {
+        LinearLayout cell = new LinearLayout(this);
+        cell.setOrientation(LinearLayout.VERTICAL);
+
+        FrameLayout box = new FrameLayout(this);
+        TextView ph = Ui.label(this, abbr(ch.name), 18, 0xFFEFEFF4, true);
+        ph.setGravity(Gravity.CENTER);
+        ph.setBackground(Ui.round(this, tintOf(ch.name), 10));
+        box.addView(ph, new FrameLayout.LayoutParams(-1, -1));
+        final ImageView iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        iv.setVisibility(View.GONE);
+        box.addView(iv, new FrameLayout.LayoutParams(-1, -1));
+
+        if (ch.sub != null && !ch.sub.isEmpty()) {
+            TextView hot = Ui.label(this, "人气 " + ch.sub, 10, 0xF2FFFFFF, false);
+            hot.setPadding(Ui.dp(this, 5), Ui.dp(this, 1), Ui.dp(this, 5), Ui.dp(this, 1));
+            hot.setBackground(Ui.round(this, 0x66000000, 6));
+            FrameLayout.LayoutParams hp =
+                    new FrameLayout.LayoutParams(-2, -2, Gravity.START | Gravity.BOTTOM);
+            hp.leftMargin = Ui.dp(this, 5);
+            hp.bottomMargin = Ui.dp(this, 5);
+            box.addView(hot, hp);
+        }
+        final String area = ch.group == null ? "" : ch.group.replace("B站·", "");
+        if (!area.isEmpty()) {
+            TextView tag = Ui.label(this, area, 10, 0xF2FFFFFF, false);
+            tag.setPadding(Ui.dp(this, 5), Ui.dp(this, 1), Ui.dp(this, 5), Ui.dp(this, 1));
+            tag.setBackground(Ui.round(this, 0x66000000, 6));
+            FrameLayout.LayoutParams tp =
+                    new FrameLayout.LayoutParams(-2, -2, Gravity.END | Gravity.BOTTOM);
+            tp.rightMargin = Ui.dp(this, 5);
+            tp.bottomMargin = Ui.dp(this, 5);
+            box.addView(tag, tp);
+        }
+        cell.addView(box, new LinearLayout.LayoutParams(-1, w * 9 / 16));
+
+        TextView title = Ui.label(this, ch.name, 13, Ui.TEXT, true);
+        title.setMaxLines(1);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-1, -2);
+        tlp.topMargin = Ui.dp(this, 7);
+        cell.addView(title, tlp);
+
+        TextView up = Ui.label(this, "B站直播" + (area.isEmpty() ? "" : " · " + area), 11, Ui.DIM, false);
+        up.setMaxLines(1);
+        up.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(-1, -2);
+        ulp.topMargin = Ui.dp(this, 3);
+        cell.addView(up, ulp);
+
+        cell.setOnClickListener(v -> playLive(ch));
+
+        if (ch.logo != null && !ch.logo.isEmpty()) {
+            imgPool.execute(() -> {
+                Bitmap b = null;
+                try {
+                    b = Net.image(ch.logo, w);
+                } catch (Throwable ignore) {
+                }
+                final Bitmap fb = b;
+                if (fb == null) return;
+                runOnUiThread(() -> {
+                    iv.setImageBitmap(fb);
+                    iv.setVisibility(View.VISIBLE);
+                });
+            });
+        }
+        return cell;
     }
 
     /** 首页「B站」分类的页面骨架：头卡（说明）+ 分区宫格，整块塞进首页的滚动容器。 */
@@ -1679,7 +1755,8 @@ public class HomeActivity extends Activity {
         head.setBackground(gradientBox());
         discCol.addView(head, new LinearLayout.LayoutParams(-1, Ui.dp(this, 154)));
 
-        String[] en = {"NOW SHOWING", "NETFLIX", "COLLECTIONS", "RANKING", "LIVE TV"};
+        if (discTab < 0 || discTab > 3) discTab = 0;   // 直播胶囊已从发现页去掉，索引只留 0~3
+        String[] en = {"NOW SHOWING", "NETFLIX", "COLLECTIONS", "RANKING"};
         TextView word = Ui.label(this, en[discTab], 26, 0x1FFFFFFF, true);
         FrameLayout.LayoutParams wlp = new FrameLayout.LayoutParams(-2, -2);
         wlp.leftMargin = Ui.dp(this, 16);
@@ -1694,7 +1771,7 @@ public class HomeActivity extends Activity {
         plp.gravity = Gravity.BOTTOM;
         head.addView(pills, plp);
 
-        String[] names = {"上映表", "Netflix", "专题", "排行榜", "直播"};
+        String[] names = {"上映表", "Netflix", "专题", "排行榜"};
         for (int i = 0; i < names.length; i++) {
             final int idx = i;
             TextView t = Ui.label(this, names[i], 15, idx == discTab ? Ui.TEXT : 0xFFD0D0D6, idx == discTab);
@@ -1715,10 +1792,6 @@ public class HomeActivity extends Activity {
         loading(body);
         if (discScroll != null) discScroll.post(() -> discScroll.scrollTo(0, 0));
 
-        if (discTab == 4) {                       // 直播：分组胶囊 + 台标宫格
-            liveBoard(body);
-            return;
-        }
         if (discTab == 0) {                       // 上映表：按首映日期排月份
             upcomingBoard(body);
             return;
@@ -1875,8 +1948,11 @@ public class HomeActivity extends Activity {
                 undated.add(it);
                 continue;
             }
-            if (d.compareTo(today) >= 0) soon.add(it);
-            else shown.add(it);
+            if (d.compareTo(today) >= 0) {
+                soon.add(it);                       // 还没上：进「即将上映」
+            } else if (daysFromToday(d) > -120) {
+                shown.add(it);                      // 只把近 120 天内上过的算「正在热映」，更早的不往里塞
+            }
         }
 
         final List<Site.Item> pool = upSoon ? soon : shown;
