@@ -788,7 +788,17 @@ public class HomeActivity extends Activity {
         pills.setOrientation(LinearLayout.HORIZONTAL);
         final HorizontalScrollView hs = new HorizontalScrollView(this);
         hs.setHorizontalScrollBarEnabled(false);
+        pills.setPadding(0, 0, Ui.dp(this, 6), 0);   // 滑到最右时最后一颗胶囊不贴着边线
         hs.addView(pills, new FrameLayout.LayoutParams(-2, -1));
+        // 胶囊被视口切断时会露出半颗残缺的圆弧，看着像版面错位（电视宽屏尤其明显）：
+        // 在横滑区右端盖一层向右渐隐，让「后面还有」这件事看起来是设计出来的，而不是被切掉。
+        final FrameLayout hsWrap = new FrameLayout(this);
+        hsWrap.addView(hs, new FrameLayout.LayoutParams(-1, -1));
+        View pillFade = new View(this);
+        pillFade.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{0x00000000, Ui.BG}));
+        FrameLayout.LayoutParams fdp = new FrameLayout.LayoutParams(Ui.dp(this, 26), -1, Gravity.RIGHT);
+        hsWrap.addView(pillFade, fdp);
 
         // ---- 列表模式：左侧分类竖栏 ----
         final LinearLayout sideCol = new LinearLayout(this);
@@ -813,7 +823,7 @@ public class HomeActivity extends Activity {
         final LinearLayout hrow = new LinearLayout(this);
         hrow.setOrientation(LinearLayout.HORIZONTAL);
         hrow.setGravity(Gravity.CENTER_VERTICAL);
-        hrow.addView(hs, new LinearLayout.LayoutParams(0, -1, 1f));
+        hrow.addView(hsWrap, new LinearLayout.LayoutParams(0, -1, 1f));
         LinearLayout.LayoutParams vp = new LinearLayout.LayoutParams(-2, -2);
         vp.leftMargin = Ui.dp(this, 8);
         hrow.addView(viewBtn, vp);
@@ -855,7 +865,7 @@ public class HomeActivity extends Activity {
         col.addView(listWrap, lp2);
 
         grid.setVisibility(listMode[0] ? View.GONE : View.VISIBLE);
-        hs.setVisibility(listMode[0] ? View.GONE : View.VISIBLE);
+        hsWrap.setVisibility(listMode[0] ? View.GONE : View.VISIBLE);
         listWrap.setVisibility(listMode[0] ? View.VISIBLE : View.GONE);
 
         final Runnable[] paint = new Runnable[1];
