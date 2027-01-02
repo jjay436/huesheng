@@ -85,6 +85,11 @@ bash build.sh
 `live/live_gitv.m3u` 是一份经过实测的央视 / 卫视直连清单（央视 17 台 + 卫视 31 台、单一网关，2027-01-02 实测：首分片约 4 MB / 0.6 s，`#EXT-X-PROGRAM-DATE-TIME` 与当日时间一致）。它随 App 内置一份当主地址，同时在这里单独留一份，方便别的播放器直接下载使用：
 
 - https://raw.githubusercontent.com/jjay436/huesheng/main/live/live_gitv.m3u
+
+`live/live_prov.m3u` 是按省级行政区整理的各省直播源：**31 个省 / 自治区 / 直辖市 + 香港 2 台（Jade、Pearl）+ 台湾 5 台，共 118 条、33 个省级区划**（澳门暂无可播地址）。2027-01-02 在东莞联通家宽 + 小米 23049RAD8C 上逐条实机验过：playlist 首行 `#EXTM3U` 可读、首分片 HTTP 200、首片 > 50 KB 才算通过。同省同名台最多保留 2 个不同域名的地址当备用；绝大多数省只有省台 / 卫视两路，省级地面频道只在部分省拿到（河南梨园 / 文物宝库 / 武术，河北农民 / 邯郸公共 / 邯郸科教，吉林生活 / 都市 / 影视 / 综艺文化，江苏城市 / 国际 / 南京教科，浙江教科 / 新闻 / 数码时代 / 经济，上海第一财经 / 东方影视，广东大湾区 / 深圳，海南文旅 / 少儿 / 新闻 / 南国都市，陕西体育休闲 / 秦腔 等）。
+
+- https://raw.githubusercontent.com/jjay436/huesheng/main/live/live_prov.m3u
+
 ## B 站直播
 
 `Bili.java` 只调 `api.live.bilibili.com` 上的公开 web 接口（分区表 / 分区房间列表 / 播放地址），请求头只带公开的浏览器 UA、Referer 和一枚进程内生成的随机设备标识 cookie，不含任何账号凭据、token 或签名材料。接口路径固定写在文件顶部的常量里，接口有变化时只需改那里。
@@ -106,7 +111,7 @@ src/com/jay/qingbo/   Java 源码
   Cache / Covers / FrameCover / Poster / PlayCache / Prefs / Ui / SwipeBox / SplashActivity
 res/                  布局与 drawable（颜色统一走 Ui.*，不写死 hex）
 assets/seed/          首屏离线快照（抓不到站点时兜底）
-live/                 独立直播源（live_gitv.m3u，可单独下载）
+live/                 独立直播源（live_gitv.m3u 央视+卫视 / live_prov.m3u 各省，均可单独下载）
 libs/                 ExoPlayer、Guava 等第三方二进制依赖
 ```
 
