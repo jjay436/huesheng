@@ -1,0 +1,28 @@
+#EXTM3U
+# 汇声内置国际直播源（2027-01-02 真机实测：m3u8 + 首片可拉才保留，东莞家宽出口）
+#EXTINF:-1 tvg-country="hk" group-title="港澳台",TVB 明珠台
+http://27.41.251.17:1080/hls/568/index.m3u8
+#EXTINF:-1 tvg-country="tw" group-title="港澳台",台湾原民台
+https://streamipcfapp.akamaized.net/live/_definst_/live_720/key_b1500.m3u8
+#EXTINF:-1 tvg-country="tw" group-title="港澳台",美好生活台
+https://5ddce30eb4b55.streamlock.net/bltvhd/bltv1/playlist.m3u8
+#EXTINF:-1 tvg-country="tw" group-title="港澳台",CGNTV 中文
+https://d3e05csss9c272.cloudfront.net/out/v1/f0bf71c57581470fb9379f603e8f5d83/CGNWebLiveCN.m3u8
+#EXTINF:-1 tvg-country="kr" group-title="日韩",TV 朝鲜
+http://onair.cdn.tvchosun.com/origin1/_definst_/tvchosun_s1/playlist.m3u8
+#EXTINF:-1 tvg-country="kr" group-title="日韩",TV 朝鲜 2
+http://onair2.cdn.tvchosun.com/origin2/_definst_/tvchosun_s3/playlist.m3u8
+#EXTINF:-1 tvg-country="kr" group-title="日韩",KCTV 济州
+http://119.77.96.184:1935/chn05/chn05/playlist.m3u8
+#EXTINF:-1 tvg-country="jp" group-title="日韩",Weathernews 气象
+https://rch01e-alive-hls.akamaized.net/38fb45b25cdb05a1/out/v1/4e907bfabc684a1dae10df8431a84d21/index.m3u8
+#EXTINF:-1 tvg-country="jp" group-title="日韩",QVC 日本
+https://d1flvb4iqlercm.cloudfront.net/live/live_1080p_2nd.m3u8
+#EXTINF:-1 tvg-country="sg" group-title="国际",CNA 新加坡
+https://d2e1asnsl7br7b.cloudfront.net/7782e205e72f43aeb4a48ec97f66ebbe/index.m3u8
+#EXTINF:-1 tvg-country="sg" group-title="国际",CNA Originals
+https://amg01082-cna-amg01082c1-rlaxx-us-11304.playouts.now.amagi.tv/playlist.m3u8
+#EXTINF:-1 tvg-country="us" group-title="国际",Fox 天气
+https://aka-live1050.delivery.roku.com/2ff50939-341e-4fa8-becf-718769322f14/t2-origin/out/v1/live.m3u8
+#EXTINF:-1 tvg-country="us" group-title="国际",Reuters TV
+https://amg00453-reuters-amg00453c1-rakuten-uk-2110.playouts.now.amagi.tv/playlist/amg00453-reuters-reuters-rakutenuk/playlist.m3u8

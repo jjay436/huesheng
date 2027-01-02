@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.util.Log;
 import android.util.LruCache;
 import android.view.TextureView;
 import android.view.ViewGroup;
@@ -145,6 +146,11 @@ public final class FrameCover {
         MediaSource msRef;
 
         void start() {
+            // 页面已经关了就别再开一个静音播放器在后台偷偷拉流
+            if (act.isFinishing() || act.isDestroyed()) {
+                release();
+                return;
+            }
             FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(Ui.dp(act, 320), Ui.dp(act, 180));
             act.addContentView(host, lp);
             p.setVideoTextureView(tv);
@@ -153,8 +159,23 @@ public final class FrameCover {
             p.setMediaSource(msRef);
             p.prepare();
             p.setPlayWhenReady(true);
-            h.postDelayed(() -> fail(), 15000);
+            h.postDelayed(failR, 15000);
+            h.postDelayed(guardR, 400);
         }
+
+        /** 抽帧是临时任务：一离开页面立刻收摊，不留后台在跑的播放实例。 */
+        final Runnable guardR = new Runnable() {
+            @Override public void run() {
+                if (done) return;
+                if (act.isFinishing() || act.isDestroyed()) {
+                    fail();
+                    return;
+                }
+                h.postDelayed(this, 400);
+            }
+        };
+
+        private final Runnable failR = () -> fail();
 
         @Override public void onRenderedFirstFrame() {
             capture();
@@ -190,6 +211,8 @@ public final class FrameCover {
         }
 
         void release() {
+            try { h.removeCallbacks(guardR); } catch (Throwable ignore) { }
+            try { h.removeCallbacks(failR); } catch (Throwable ignore) { }
             try {
                 p.removeListener(this);
                 p.release();

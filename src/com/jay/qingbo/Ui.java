@@ -21,7 +21,12 @@ public final class Ui {
     }
 
     public static int dp(Context c, float v) {
-        return (int) (v * c.getResources().getDisplayMetrics().density + 0.5f);
+        return (int) (v * Tv.SCALE * c.getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    /** 字号也要跟着电视放大，sp 不能只靠 dp 那套。 */
+    public static int sp(Context c, float v) {
+        return (int) (v * Tv.SCALE + 0.5f);
     }
 
     public static GradientDrawable round(Context c, int color, float radiusDp) {
@@ -42,7 +47,7 @@ public final class Ui {
     public static TextView label(Context c, String text, float sp, int color, boolean bold) {
         TextView t = new TextView(c);
         t.setText(text);
-        t.setTextSize(sp);
+        t.setTextSize(Math.max(1, sp(c, sp)));
         t.setTextColor(color);
         if (bold) t.setTypeface(t.getTypeface(), android.graphics.Typeface.BOLD);
         return t;

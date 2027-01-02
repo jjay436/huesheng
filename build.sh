@@ -36,7 +36,7 @@ ALIAS=${QINGBO_KEY_ALIAS:-qingbo}
 
 OUT=out
 APK=qingbo.apk
-LIBJARS=$(ls libs/annotation.jar libs/guava.jar libs/failureaccess.jar libs/*/classes.jar | paste -sd:)
+LIBJARS=$(ls libs/annotation.jar libs/guava.jar libs/failureaccess.jar libs/jlayer.jar libs/*/classes.jar | paste -sd:)
 
 rm -rf $OUT && mkdir -p $OUT/gen $OUT/classes $OUT/dex
 

@@ -15,6 +15,12 @@ public final class Prefs {
         public long pos = 0, ts = 0;
     }
 
+    /** 外链片库的一条：电脑/手机上抓到的直链，粘进来就能播。 */
+    public static final class Link {
+        public String title = "", url = "", src = "";
+        public long ts = 0;
+    }
+
     private static final String NAME = "qingbo";
     private static final int MAX_RECENT = 8;
     private static final int MAX_HIST = 40;
@@ -35,6 +41,16 @@ public final class Prefs {
     public static final String LINE_DIRECT = "direct";
     public static final String LINE_DNS = "dns";
     public static final String LINE_PROXY = "proxy";
+
+    /** 电视模式：0 自动（按系统 UI 模式认）、1 强制电视、2 强制手机。 */
+    public static int tvMode(Context c) {
+        return sp(c).getInt("tv_mode", 0);
+    }
+
+    public static void setTvMode(Context c, int v) {
+        sp(c).edit().putInt("tv_mode", v).apply();
+        Tv.reset();
+    }
 
     public static String line(Context c) {
         String v = sp(c).getString("line", LINE_DIRECT);
@@ -72,6 +88,15 @@ public final class Prefs {
         sp(c).edit().putString("live_src", join(clean)).apply();
     }
 
+    /** 直播页只要可播的台（默认关，关着时死台灰显占位）。 */
+    public static boolean liveOnlyOk(Context c) {
+        return sp(c).getBoolean("live_only_ok", false);
+    }
+
+    public static void setLiveOnlyOk(Context c, boolean v) {
+        sp(c).edit().putBoolean("live_only_ok", v).apply();
+    }
+
     /** 直播页上次停在哪个分组。 */
     public static String liveGroup(Context c) {
         return sp(c).getString("live_group", "");
@@ -79,6 +104,107 @@ public final class Prefs {
 
     public static void setLiveGroup(Context c, String g) {
         sp(c).edit().putString("live_group", g == null ? "" : g).apply();
+    }
+
+    /** 直播页视图：grid=三列宫格（台标大，认台快），list=左分类竖栏 + 右行列表（扫台快）。 */
+    public static String liveView(Context c) {
+        return "list".equals(sp(c).getString("live_view", "grid")) ? "list" : "grid";
+    }
+
+    public static void setLiveView(Context c, String v) {
+        sp(c).edit().putString("live_view", "list".equals(v) ? "list" : "grid").apply();
+    }
+
+    /** 上次看的台：直播页顶部的「在播预览条」靠它，没看过就不显示这条。 */
+    public static String[] liveLast(Context c) {
+        String n = sp(c).getString("live_last_name", "");
+        String g = sp(c).getString("live_last_group", "");
+        String u = sp(c).getString("live_last_url", "");
+        if (n.isEmpty() || u.isEmpty()) return null;
+        return new String[]{n, g, u};
+    }
+
+    public static void setLiveLast(Context c, String name, String group, String url) {
+        sp(c).edit()
+                .putString("live_last_name", name == null ? "" : name)
+                .putString("live_last_group", group == null ? "" : group)
+                .putString("live_last_url", url == null ? "" : url)
+                .apply();
+    }
+
+    // ---- 外链片库（一行一条：标题<TAB>地址<TAB>来源<TAB>时间戳） ----
+    private static final int MAX_LINK = 60;
+
+    public static List<Link> links(Context c) {
+        List<Link> out = new ArrayList<Link>();
+        for (String row : sp(c).getString("links", "").split("\n")) {
+            String[] f = row.split("\t");
+            if (f.length < 4 || f[1].trim().isEmpty()) continue;
+            Link l = new Link();
+            l.title = f[0];
+            l.url = f[1];
+            l.src = f[2];
+            try { l.ts = Long.parseLong(f[3]); } catch (Exception ignore) { }
+            out.add(l);
+        }
+        return out;
+    }
+
+    /** 同一地址不重复存；新加的放最前。 */
+    public static void addLink(Context c, String title, String url, String src) {
+        url = url == null ? "" : url.trim();
+        if (!url.startsWith("http")) return;
+        List<Link> cur = links(c);
+        for (int i = 0; i < cur.size(); i++) {
+            if (cur.get(i).url.equals(url)) {
+                cur.remove(i);
+                break;
+            }
+        }
+        Link l = new Link();
+        l.url = url;
+        l.title = title == null || title.trim().isEmpty() ? hostOf(url) : title.trim();
+        l.src = src == null ? "" : src.trim();
+        l.ts = System.currentTimeMillis();
+        cur.add(0, l);
+        while (cur.size() > MAX_LINK) cur.remove(cur.size() - 1);
+        saveLinks(c, cur);
+    }
+
+    public static void dropLink(Context c, String url) {
+        List<Link> cur = links(c);
+        for (int i = 0; i < cur.size(); i++) {
+            if (cur.get(i).url.equals(url)) {
+                cur.remove(i);
+                break;
+            }
+        }
+        saveLinks(c, cur);
+    }
+
+    public static void clearLinks(Context c) {
+        sp(c).edit().putString("links", "").apply();
+    }
+
+    private static void saveLinks(Context c, List<Link> list) {
+        StringBuilder sb = new StringBuilder();
+        for (Link l : list) {
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(safe(l.title)).append('\t').append(l.url).append('\t')
+                    .append(safe(l.src)).append('\t').append(l.ts);
+        }
+        sp(c).edit().putString("links", sb.toString()).apply();
+    }
+
+    /** 只留主机名，列表里用来看「这条是哪个 CDN」。 */
+    public static String hostOf(String url) {
+        try {
+            java.net.URL u = new java.net.URL(url);
+            String h = u.getHost();
+            return h == null ? url : h;
+        } catch (Exception e) {
+            return url;
+        }
     }
 
     // ---- 最近搜索 ----

@@ -2,10 +2,12 @@ package com.jay.qingbo;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.graphics.drawable.GradientDrawable;
 import android.content.res.Configuration;
 import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Bundle;
+import android.text.TextUtils;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Build;
@@ -41,6 +43,11 @@ import com.google.android.exoplayer2.source.MediaSource;
 import com.google.android.exoplayer2.source.ProgressiveMediaSource;
 import com.google.android.exoplayer2.source.hls.HlsMediaSource;
 import com.google.android.exoplayer2.upstream.DefaultHttpDataSource;
+import com.google.android.exoplayer2.audio.AudioRendererEventListener;
+import com.google.android.exoplayer2.audio.AudioSink;
+import com.google.android.exoplayer2.mediacodec.MediaCodecInfo;
+import com.google.android.exoplayer2.mediacodec.MediaCodecSelector;
+import com.google.android.exoplayer2.mediacodec.MediaCodecUtil;
 import com.google.android.exoplayer2.util.MimeTypes;
 import com.google.android.exoplayer2.video.VideoSize;
 
@@ -57,6 +64,16 @@ public class PlayerActivity extends Activity {
     private LinearLayout llEps, controls, epsBar;
     /** 小屏画面下方原来是一大片黑，改成一条「好片推荐」横排（跟官方详情页下方那排同位置）。 */
     private LinearLayout recWrap;
+    /** 直播小屏时画面下方那块：原来是留黑的推荐区，改成同组频道的台标选择条。 */
+    private LinearLayout pickWrap;
+    private LinearLayout pickRows;
+    private TextView pickHeadSub;
+    /** 节目单浮层：真节目表（51zmt），让人知道这个台今天都排了什么。 */
+    private FrameLayout epgPanel;
+    private LinearLayout epgList;
+    private ScrollView epgSv;
+    private View epgCurRow;
+    private TextView epgHead;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private String[] eps = new String[0];
@@ -73,12 +90,30 @@ public class PlayerActivity extends Activity {
     private boolean switchingLine;
     /** 直播：直接把频道的直链交给播放器，不走站点解析，也没有选集。 */
     private boolean liveIn = false;
+    // ---- 电视式切台：同一分组里按列表顺序切上一个 / 下一个，原地换流不退出页面 ----
+    private View chRow;
+    private TextView btnPrev, btnNext, tvCh;
+    private String groupIn = "";
+    private java.util.List<Live.Ch> chList = null;
+    private int chIdx = -1;
+    /** 电视式换台浮层：中央台标小格，点了原地换台，不退出播放页。 */
+    private FrameLayout chPanel;
+    private boolean chPanelLand;
+    // 聚合站的短链（r.jdshipin.com/xxx 这种）不带 .m3u8，靠后缀分不出是 HLS 还是 mp4；
+    // 直播里先按普通文件播，报「解析不了」再换 HLS 重试一次
+    private boolean hlsRetry;
+    private com.google.android.exoplayer2.upstream.DataSource.Factory lastDs;
+    private LinearLayout chPanelGrid;
+    /** 约左下角那条 OSD：切台时闪一下「台名 · 第 N 台」，2.6 秒自己淡出。 */
+    private TextView osd;
     private String[] liveAlt = new String[0];
     private final java.util.HashSet<String> triedLive = new java.util.HashSet<String>();
     /** B 站直播间 id：地址会过期，播不动就按它重取一次。 */
     private int biliRoom = 0;
     private boolean biliRetried = false;
     private long startPos = 0;
+    /** 抓源工具给的总时长（整集 TS 不带索引，ExoPlayer 自己算不出来，没有它就显示 --:-- 也拖不动）。 */
+    private long durHintMs = 0;
     private boolean dragging = false, resolving = false, full = false;
     private int errRetried = 0;
     private float aspect = 9f / 16f;
@@ -124,9 +159,10 @@ public class PlayerActivity extends Activity {
         @Override public void run() {
             if (player != null) {
                 long dur = player.getDuration();
+                if (dur <= 0) dur = durHintMs;   // 整集 TS 没索引时用抓源给的长度，进度条和总时长才有意义
                 if (dur > 0 && !dragging) {
                     seek.setMax((int) Math.min(dur, Integer.MAX_VALUE));
-                    seek.setProgress((int) player.getCurrentPosition());
+                    seek.setProgress((int) Math.min(player.getCurrentPosition(), dur));
                 }
                 tvCur.setText(liveIn ? "LIVE" : fmt(player.getCurrentPosition()));
                 tvDur.setText(liveIn ? "直播" : (dur > 0 ? fmt(dur) : "--:--"));
@@ -138,6 +174,9 @@ public class PlayerActivity extends Activity {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        // 电视口径：播放页一律横屏。真机电视本来就横着，手机开「强制电视界面」时靠这句把屏转过来，
+        // 否则会留在竖屏、画面只占中间一条。
+        if (Tv.on(this)) setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         Net.applyProxy(Prefs.proxy(this));
         Net.installTrustAll();
         setContentView(R.layout.activity_player);
@@ -205,6 +244,34 @@ public class PlayerActivity extends Activity {
         String[] liveAlts = getIntent().getStringArrayExtra("alts");
         if (liveAlts != null) liveAlt = liveAlts;
         biliRoom = getIntent().getIntExtra("bili", 0);
+        String gp = getIntent().getStringExtra("group");
+        if (gp != null) groupIn = gp;
+
+        // 抓源工具投递入口：huisheng://play?u=<URL 编码后的直链>&t=<标题>
+        // 只认 http(s)，别的应用借道也放不出本地文件，安全面无增加。
+        android.net.Uri du = getIntent().getData();
+        if (du != null && "huisheng".equals(du.getScheme())) {
+            String u = du.getQueryParameter("u");
+            if (u != null && (u.startsWith("http://") || u.startsWith("https://"))) {
+                playUrl = u;
+                id = "ext:" + Integer.toHexString(u.hashCode());
+                lineName = "抓源";
+                liveIn = false;
+                eps = new String[]{u};
+                labels = new String[]{"整集"};
+                index = 0;
+            }
+            String dt = du.getQueryParameter("t");
+            if (dt != null && !dt.trim().isEmpty()) titleIn = dt;
+            try {
+                String dd = du.getQueryParameter("d");
+                if (dd != null && !dd.trim().isEmpty()) {
+                    long sec = Long.parseLong(dd.trim());
+                    if (sec > 0) durHintMs = sec * 1000L;
+                }
+            } catch (Throwable ignore) {
+            }
+        }
 
         applyVideoSize();
         sheet.post(this::applyVideoSize);
@@ -212,25 +279,49 @@ public class PlayerActivity extends Activity {
         if (sheet != null) {
             LinearLayout.LayoutParams recLp = new LinearLayout.LayoutParams(-1, 0);
             recLp.weight = 1f;
-            sheet.addView(buildRecommend(), recLp);
+            if (liveIn) {
+                // 电视口径：小屏时下方别留黑，直接给同组台标做快选，点哪个原地换哪个
+                pickWrap = buildChannelPicker();
+                sheet.addView(pickWrap, recLp);
+            } else {
+                sheet.addView(buildRecommend(), recLp);
+            }
         }
         updateTitle();
         refreshLineChip();
+        // 电视直播的口径：点台进来就横屏全屏，别先给半屏画面再让用户按放大
+        if (liveIn || Tv.on(this)) ui.postDelayed(this::toggleFull, 280);
 
         findViewById(R.id.btn_back).setOnClickListener(v -> onBackPressed());
         findViewById(R.id.btn_ext).setOnClickListener(v -> openExternal());
         findViewById(R.id.btn_full).setOnClickListener(v -> toggleFull());
         // 换线路挪到选集条左侧，点它弹线路列表（原地切，不跳回详情页）
+        chRow = findViewById(R.id.ch_row);
+        btnPrev = findViewById(R.id.btn_prev);
+        btnNext = findViewById(R.id.btn_next);
+        tvCh = findViewById(R.id.tv_ch);
+        if (btnPrev != null) btnPrev.setOnClickListener(v -> switchCh(-1));
+        if (btnNext != null) btnNext.setOnClickListener(v -> switchCh(1));
+        // 电视软件的口径：点中间那颗「第 N / 总数」就弹台标墙，比一个个按 ◀▶ 快得多
+        if (tvCh != null) tvCh.setOnClickListener(v -> showChPanel());
+        if (chRow != null) chRow.setOnLongClickListener(v -> { showChPanel(); return true; });
+        if (liveIn) loadChannelSiblings();
         btnLine = findViewById(R.id.btn_line);
         btnLine.setOnClickListener(v -> pickLine());
         btnLine.setOnLongClickListener(v -> { pickLineWithProbe(); return true; });
         refreshLineChip();
         if (liveIn) {
             // 直播没有选集、也没有"线路"概念（同名频道不同源由播放器自己切）：
-            // 选集条和线路胶囊一起收掉，进度条锁死，右边只留"直播"两个字。
+            // 选集条和线路胶囊一起收掉，进度条锁死，那颗「选集」改成「节目单」——电视软件都有这口。
             epsBar.setVisibility(View.GONE);
             btnLine.setVisibility(View.GONE);
-            findViewById(R.id.btn_eps).setVisibility(View.GONE);
+            TextView be = findViewById(R.id.btn_eps);
+            be.setText("节目单");
+            be.setVisibility(View.VISIBLE);
+            be.setOnTouchListener((v, ev) -> {
+                android.util.Log.i("qingbo", "eps touch act=" + ev.getAction() + " y=" + ev.getY());
+                return false;
+            });
             seek.setEnabled(false);
             tvDur.setText("直播");
         }
@@ -248,6 +339,11 @@ public class PlayerActivity extends Activity {
         });
 
         findViewById(R.id.btn_eps).setOnClickListener(v -> {
+            android.util.Log.i("qingbo", "eps click live=" + liveIn);
+            if (liveIn) {
+                showEpgPanel();
+                return;
+            }
             if (llEps.getChildCount() > 0) {
                 HorizontalScrollView hsv = (HorizontalScrollView) llEps.getParent();
                 View cur = llEps.getChildAt(Math.min(index, llEps.getChildCount() - 1));
@@ -265,13 +361,14 @@ public class PlayerActivity extends Activity {
 
         seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
-                if (fromUser && player != null) {
-                    player.seekTo(p);
-                    tvCur.setText(fmt(p));
-                }
+                if (fromUser) tvCur.setText(fmt(p));
             }
             @Override public void onStartTrackingTouch(SeekBar sb) { dragging = true; }
-            @Override public void onStopTrackingTouch(SeekBar sb) { dragging = false; }
+            @Override public void onStopTrackingTouch(SeekBar sb) {
+                dragging = false;
+                if (player != null && sb.getProgress() > 0) player.seekTo(sb.getProgress());
+                tvCur.setText(fmt(sb.getProgress()));
+            }
         });
 
         resolutionAndPlay();
@@ -293,6 +390,12 @@ public class PlayerActivity extends Activity {
                         || (full && controls.getVisibility() == View.VISIBLE);
                 showControls(!showing);
                 return true;
+            }
+
+            @Override public void onLongPress(MotionEvent e) {
+                // 全屏时控制条是收起来的：长按画面直接出节目单（这个台今天都排了什么），
+                // 换台靠小屏下方的台标快选区、全屏的 ◀▶ 和左右滑，别都挤在长按上
+                if (liveIn) showEpgPanel();
             }
 
             @Override public boolean onDoubleTap(MotionEvent e) {
@@ -318,9 +421,9 @@ public class PlayerActivity extends Activity {
                     touchMode = MODE_NONE;
                     startBright = currentBrightness();
                     startVolume = am == null ? 0 : am.getStreamVolume(AudioManager.STREAM_MUSIC);
-                    if (player != null && player.getDuration() > 0) {
-                        seekSpanMs = (int) Math.min(player.getDuration(), 15 * 60 * 1000L);
-                    }
+                    long anyDur = player == null ? 0 : player.getDuration();
+                    if (anyDur <= 0) anyDur = durHintMs;   // 整集 TS 没索引，用抓源的 d 兜底
+                    if (anyDur > 0) seekSpanMs = (int) Math.min(anyDur, 15 * 60 * 1000L);
                     break;
 
                 case MotionEvent.ACTION_MOVE: {
@@ -349,6 +452,7 @@ public class PlayerActivity extends Activity {
                         flashHud((iv == 0 ? "🔇" : "🔊") + "  音量 " + pct + "%", pct);
                     } else if (touchMode == MODE_SEEK) {
                         long dur = player == null ? 0 : player.getDuration();
+                        if (dur <= 0) dur = durHintMs;
                         if (dur <= 0) break;
                         long cur = player.getCurrentPosition();
                         long delta = (long) (dx / (float) Math.max(1, v.getWidth()) * seekSpanMs);
@@ -363,6 +467,7 @@ public class PlayerActivity extends Activity {
                 case MotionEvent.ACTION_CANCEL:
                     if (touchMode == MODE_SEEK && player != null) {
                         long dur = player.getDuration();
+                        if (dur <= 0) dur = durHintMs;
                         if (dur > 0) {
                             player.seekTo(clamp(seekTarget, 0, dur));
                             tvCur.setText(fmt(seekTarget));
@@ -450,7 +555,11 @@ public class PlayerActivity extends Activity {
     private void updateTitle() {
         String lab = index < labels.length ? labels[index] : "";
         String t = titleIn + (lab.isEmpty() ? "" : " · " + lab);
-        if (liveIn) t = titleIn + " · 直播";
+        if (liveIn) {
+            // 直播页标题第二段给当前节目（51zmt 节目单），没有节目单才退回「直播」
+            String ep = Epg.title(this, titleIn);
+            t = titleIn + " · " + (ep == null ? "直播" : ep);
+        }
         tvTitle.setText(t);
         tvTop.setText(t);
     }
@@ -574,7 +683,10 @@ public class PlayerActivity extends Activity {
         topBar.setVisibility(show ? View.VISIBLE : View.GONE);
         controls.setVisibility(show ? View.VISIBLE : View.GONE);
         if (epsBar != null && !liveIn) epsBar.setVisibility(show ? View.VISIBLE : View.GONE);
-        if (show) ui.postDelayed(hideTask, 3500);
+        if (show) {
+            if (Tv.on(this)) Focus.focusFirst(controls);
+            ui.postDelayed(hideTask, 6000);
+        }
     }
 
     /** 竖屏小屏下方原来一大片黑，改成可滚的推荐区（跟官方「好片推荐」一样的样式，多组填满）。 */
@@ -584,6 +696,95 @@ public class PlayerActivity extends Activity {
             {"热播剧集", "/channel/2.html"},
             {"综艺动漫", "/channel/3.html"},
     };
+
+    /** 小屏时画面下方的频道快选区：当前这一组全部台，横滑点选原地换台。 */
+    private LinearLayout buildChannelPicker() {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setBackgroundColor(0xFF0B0B0D);
+        wrap.setPadding(Ui.dp(this, 16), Ui.dp(this, 10), 0, Ui.dp(this, 8));
+
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        TextView hd = Ui.label(this, "频道", 15, Ui.TEXT, true);
+        head.addView(hd);
+        TextView sub = Ui.label(this, groupIn.isEmpty() ? "" : (" · " + groupIn), 11, Ui.DIM, false);
+        head.addView(sub);
+        head.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+        // 这块原本只是「点台标换台」的说明字，改成能点的「节目单 ›」：
+        // 电视软件里看节目单是高频动作，放在台标墙标题行比藏控制条里好找
+        TextView tip = Ui.label(this, "节目单 ›", 11, CY, true);
+        tip.setPadding(Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 4));
+        tip.setOnClickListener(v -> showEpgPanel());
+        head.addView(tip);
+        LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(-1, -2);
+        hp.rightMargin = Ui.dp(this, 16);
+        hp.bottomMargin = Ui.dp(this, 8);
+        wrap.addView(head, hp);
+
+        LinearLayout rows = new LinearLayout(this);
+        rows.setOrientation(LinearLayout.VERTICAL);
+        epgSv = new ScrollView(this);
+        ScrollView sv = epgSv;
+        sv.setVerticalScrollBarEnabled(false);
+        sv.addView(rows, new FrameLayout.LayoutParams(-1, -2));
+        wrap.addView(sv, new LinearLayout.LayoutParams(-1, 0, 1f));
+        pickRows = rows;
+        pickHeadSub = sub;
+        fillChannelPicker();
+        return wrap;
+    }
+
+    /** 把当前组的台画进快选区，当前台青绿高亮；台多时分两行横滑，别挤成一条细线。 */
+    private void fillChannelPicker() {
+        if (pickRows == null) return;
+        pickRows.removeAllViews();
+        if (pickHeadSub != null) {
+            pickHeadSub.setText(chList == null || chList.isEmpty()
+                    ? "" : (" · " + (groupIn.isEmpty() ? "全部" : groupIn) + " " + chList.size() + " 台"));
+        }
+        if (chList == null || chList.isEmpty()) return;
+        int perRow = 6;
+        int total = Math.min(chList.size(), 48);
+        LinearLayout row = null;
+        for (int i = 0; i < total; i++) {
+            final int idx = i;
+            final Live.Ch ch = chList.get(i);
+            if (i % perRow == 0) {
+                row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+                rlp.bottomMargin = Ui.dp(this, 8);
+                rlp.rightMargin = Ui.dp(this, 16);
+                pickRows.addView(row, rlp);
+            }
+            LinearLayout cell = new LinearLayout(this);
+            cell.setOrientation(LinearLayout.VERTICAL);
+            cell.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
+            boolean on = idx == chIdx;
+            FrameLayout lb = Logos.box(this, ch, 44, 10, tintOf(ch.name), 13, 0xFFEFEFF4, true);
+            if (on) {
+                // 当前台加一圈青绿，一眼看出你现在在哪个台
+                GradientDrawable gd = new GradientDrawable();
+                gd.setColor(tintOf(ch.name));
+                gd.setCornerRadius(Ui.dp(this, 10));
+                gd.setStroke(Ui.dp(this, 2), 0xFF41E4E0);
+                lb.setBackground(gd);
+            }
+            cell.addView(lb, new LinearLayout.LayoutParams(Ui.dp(this, 44), Ui.dp(this, 40)));
+            TextView nm = Ui.label(this, ch.name, 9, on ? 0xFF41E4E0 : Ui.DIM, on);
+            nm.setSingleLine(true);
+            nm.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            nm.setGravity(android.view.Gravity.CENTER);
+            LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(Ui.dp(this, 56), -2);
+            np.topMargin = Ui.dp(this, 4);
+            cell.addView(nm, np);
+            cell.setOnClickListener(v -> switchTo(idx));
+            LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(Ui.dp(this, 56), -2);
+            row.addView(cell, cp);
+        }
+    }
 
     private View buildRecommend() {
         recWrap = new LinearLayout(this);
@@ -620,7 +821,10 @@ public class PlayerActivity extends Activity {
                 try {
                     java.util.List<Site.Item> r = Site.list(REC_GROUPS[k][1]);
                     if (r != null && !r.isEmpty()) got = r;
-                } catch (Throwable ignore) {
+                    android.util.Log.i("qingbo", "rec " + REC_GROUPS[k][0] + " n="
+                            + (r == null ? -1 : r.size()));
+                } catch (Throwable e) {
+                    android.util.Log.i("qingbo", "rec " + REC_GROUPS[k][0] + " fail " + e);
                 }
                 final java.util.List<Site.Item> fg = new java.util.ArrayList<>();
                 if (got != null) {
@@ -693,19 +897,24 @@ public class PlayerActivity extends Activity {
     }
 
     private void toggleFull() {
-        full = !full;
+        if (Tv.on(this)) full = true;   // 电视上不存在「小屏」，任何一次切换都回到全屏
+        else full = !full;
+        hideEpgPanel();
         if (full) {
             sheet.setBackgroundColor(0x00000000);
             if (recWrap != null) recWrap.setVisibility(View.GONE);
+            if (pickWrap != null) pickWrap.setVisibility(View.GONE);
             controls.setBackgroundColor(0xB3000000);
             controls.setPadding(Ui.dp(this, 16), Ui.dp(this, 10), Ui.dp(this, 16), Ui.dp(this, 12));
             tvTitle.setVisibility(View.GONE);
             topBar.setPadding(Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 16), 0);
             setSeekTopMargin(4);
             epsBar.setVisibility(View.GONE);
-            findViewById(R.id.btn_eps).setVisibility(View.GONE);
+            // 直播全屏也要留「节目单」这口，电视软件里全屏也点得到节目单
+            findViewById(R.id.btn_eps).setVisibility(liveIn ? View.VISIBLE : View.GONE);
             root.setPadding(0, 0, 0, 0);
             applyImmersive(true);
+            // 手机上靠转屏进全屏；电视/强电视模式也必须显式锁横屏，不能指望设备自然是横的
             setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
             btnRatio.setVisibility(View.VISIBLE);
             btnRatio.setText(fitVideo ? "适应" : "铺满");
@@ -715,6 +924,7 @@ public class PlayerActivity extends Activity {
             ui.removeCallbacks(hideTask);
             sheet.setBackgroundColor(0xFF0B0B0D);
             if (recWrap != null) recWrap.setVisibility(View.VISIBLE);
+            if (pickWrap != null) pickWrap.setVisibility(View.VISIBLE);
             controls.setBackgroundColor(0xFF0B0B0D);
             controls.setPadding(Ui.dp(this, 18), Ui.dp(this, 12), Ui.dp(this, 18), Ui.dp(this, 8));
             tvTitle.setVisibility(View.VISIBLE);
@@ -724,7 +934,9 @@ public class PlayerActivity extends Activity {
             findViewById(R.id.btn_eps).setVisibility(View.VISIBLE);
             root.setPadding(0, statusBarH(), 0, 0);
             applyImmersive(false);
-            setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+            setRequestedOrientation(Tv.on(this)
+                    ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
             btnRatio.setVisibility(View.GONE);
             setSubBottomMargin(10);
             showControls(true);
@@ -757,8 +969,95 @@ public class PlayerActivity extends Activity {
         videoFrame.post(this::applyVideoSize);
     }
 
+    /** 遥控器：控制条收着时上下换台 / 左右快进快退（直播时左右调音量）/ OK 唤控制条 / 长按 OK 出节目单。 */
+    @Override
+    public boolean dispatchKeyEvent(android.view.KeyEvent e) {
+        final int k = e.getKeyCode();
+        final int act = e.getAction();
+        final boolean ctrls = controls != null && controls.getVisibility() == View.VISIBLE;
+        if (act == android.view.KeyEvent.ACTION_DOWN) {
+            if (k == android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+                    || k == android.view.KeyEvent.KEYCODE_MEDIA_PLAY
+                    || k == android.view.KeyEvent.KEYCODE_MEDIA_PAUSE) {
+                if (player != null) {
+                    if (player.isPlaying()) player.pause();
+                    else player.play();
+                    flashHud(player.isPlaying() ? "▶  继续播放" : "❚❚  已暂停", 1200);
+                }
+                return true;
+            }
+            if (!ctrls) {
+                if (k == android.view.KeyEvent.KEYCODE_DPAD_UP) {
+                    if (liveIn) {
+                        switchCh(-1);
+                        return true;
+                    }
+                } else if (k == android.view.KeyEvent.KEYCODE_DPAD_DOWN) {
+                    if (liveIn) {
+                        switchCh(1);
+                        return true;
+                    }
+                } else if (k == android.view.KeyEvent.KEYCODE_DPAD_LEFT) {
+                    nudge(-1);
+                    return true;
+                } else if (k == android.view.KeyEvent.KEYCODE_DPAD_RIGHT) {
+                    nudge(1);
+                    return true;
+                } else if (k == android.view.KeyEvent.KEYCODE_DPAD_CENTER
+                        || k == android.view.KeyEvent.KEYCODE_ENTER
+                        || k == android.view.KeyEvent.KEYCODE_NUMPAD_ENTER) {
+                    if (e.getRepeatCount() >= 1 && liveIn) {
+                        showEpgPanel();          // 长按 OK：节目单
+                        return true;
+                    }
+                    showControls(true);
+                    return true;
+                }
+            } else {
+                View f = getCurrentFocus();
+                if (f == null || !f.isShown()) {
+                    Focus.decorate(controls);
+                    if (Focus.focusFirst(controls)) return true;
+                }
+            }
+        }
+        return super.dispatchKeyEvent(e);
+    }
+
+    /** 直播：左右=音量；点播：左右=快退/快进 15 秒。 */
+    private void nudge(int dir) {
+        if (liveIn) {
+            if (am == null) return;
+            int cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+            int to = Math.max(0, Math.min(maxVolume, cur + dir));
+            if (to == cur) return;
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, to, 0);
+            flashHud("音量 " + (to * 100 / Math.max(1, maxVolume)) + "%", 1000);
+            return;
+        }
+        if (player == null) return;
+        long dur = player.getDuration();
+        if (dur <= 0) dur = durHintMs;
+        if (dur <= 0) return;
+        long t = player.getCurrentPosition() + dir * 15000L;
+        if (t < 0) t = 0;
+        if (t > dur) t = dur;
+        player.seekTo(t);
+        if (tvCur != null) tvCur.setText(fmt(t));
+        flashHud((dir > 0 ? "▶▶ " : "◀◀ ") + fmt(t), 1000);
+    }
+
     @Override
     public void onBackPressed() {
+        // 浮层开着时，返回键先关浮层，不要一按就退播放页
+        if (epgOn()) {
+            hideEpgPanel();
+            return;
+        }
+        if (chPanelOn()) {
+            hideChPanel();
+            return;
+        }
         boolean land = getResources().getConfiguration().orientation
                 == Configuration.ORIENTATION_LANDSCAPE;
         if (full || land) {
@@ -773,6 +1072,502 @@ public class PlayerActivity extends Activity {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus && full) applyImmersive(true);
+    }
+
+    /** 把同组频道取出来（B 站直播按分区组取，普通台按分组取），顺便定位当前台。 */
+    private void loadChannelSiblings() {
+        if (chRow != null) chRow.setVisibility(View.VISIBLE);
+        new Thread(() -> {
+            java.util.List<Live.Ch> list;
+            if (groupIn.startsWith("B站")) list = Live.biliChannels(groupIn);
+            else if (groupIn.isEmpty()) list = Live.channels();
+            else list = Live.groupChannels(groupIn);
+            final java.util.List<Live.Ch> got = list == null ? new java.util.ArrayList<Live.Ch>()
+                    : new java.util.ArrayList<Live.Ch>(list);
+            ui.post(() -> {
+                chList = got;
+                chIdx = -1;
+                for (int i = 0; i < chList.size(); i++) {
+                    if (chList.get(i).name.equals(titleIn)) {
+                        chIdx = i;
+                        break;
+                    }
+                }
+                updateChLabel();
+                if (pickWrap != null) fillChannelPicker();
+            });
+        }).start();
+    }
+
+    private void updateChLabel() {
+        if (tvCh == null) return;
+        if (chList == null || chList.isEmpty()) {
+            tvCh.setText("单台");
+            return;
+        }
+        int i = chIdx < 0 ? 1 : chIdx + 1;
+        // 全屏时这行只剩它当入口：写成「换台 3/60」，一眼看得出能点
+        tvCh.setText("换台 " + i + "/" + chList.size());
+    }
+
+    /** dir=-1 上一个台，dir=+1 下一个台；到头发了就从另一头接上（电视那套循环切）。 */
+    private void switchCh(int dir) {
+        if (!liveIn) return;
+        if (chList == null || chList.size() < 2) {
+            toastTip("这一组只有一个台");
+            return;
+        }
+        final int n = chList.size();
+        int i = chIdx < 0 ? 0 : (chIdx + dir + n) % n;
+        switchTo(i);
+    }
+
+    /** 换到列表里第 i 个台：◀▶、台标墙、点台都走这里，切台逻辑只有一份。 */
+    private void switchTo(int i) {
+        if (!liveIn) return;
+        if (chList == null || chList.isEmpty()) return;
+        final int n = chList.size();
+        i = ((i % n) + n) % n;
+        final Live.Ch t = chList.get(i);
+        chIdx = i;
+        titleIn = t.name;
+        updateTitle();
+        if (epgOn()) fillEpgPanel();
+        Epg.warm(this, java.util.Collections.singletonList(t.name), 1, new Runnable() {
+            @Override
+            public void run() {
+                updateTitle();
+                if (epgOn()) fillEpgPanel();
+            }
+        });
+        updateChLabel();
+        flashOsd(t.name + " · 第 " + (i + 1) + " 台");
+        if (chPanelOn()) fillChPanel();
+        if (pickWrap != null) fillChannelPicker();
+        tvTip.setText("切到「" + t.name + "」…");
+        if (player != null) {
+            player.release();
+            player = null;
+        }
+        if (t.bili()) {
+            final int room = t.roomId;
+            new Thread(() -> {
+                final String u = Bili.playUrl(room);
+                ui.post(() -> {
+                    if (u == null || u.isEmpty()) {
+                        tvTip.setText("这个直播间取不到地址，再切下一个");
+                        return;
+                    }
+                    playUrl = u;
+                    biliRoom = room;
+                    startPlay(u);
+                });
+            }).start();
+            return;
+        }
+        java.util.List<String> alts = Live.altsOf(t.name);
+        String u = (alts == null || alts.isEmpty()) ? t.url : alts.get(0);
+        if (u == null || u.isEmpty()) {
+            tvTip.setText("这个台没有可用地址");
+            return;
+        }
+        playUrl = u;
+        // 换台也算「上次看到这里」：回直播页顶部预览条跟着换，不会永远停在第一次点开那个台
+        Prefs.setLiveLast(this, t.name, t.group, u);
+        startPlay(u);
+    }
+
+    private void toastTip(String msg) {
+        tvTip.setText(msg);
+    }
+
+    // ================= 电视式换台浮层 =================
+
+    private boolean chPanelOn() {
+        return chPanel != null && chPanel.getVisibility() == View.VISIBLE;
+    }
+
+    // ===== 节目单（真数据，51zmt）：电视软件里点「节目单」就能看到这个台今天都排了什么 =====
+    private static final int CY = 0xFF41E4E0;
+
+    private boolean epgOn() {
+        return epgPanel != null && epgPanel.getVisibility() == View.VISIBLE;
+    }
+
+    private void showEpgPanel() {
+        if (!liveIn) return;
+        if (osd != null) {
+            osd.animate().cancel();
+            osd.setVisibility(View.GONE);
+        }
+        if (epgPanel == null) buildEpgPanel();
+        fillEpgPanel();
+        epgPanel.setVisibility(View.VISIBLE);
+        showControls(false);
+        scrollEpgToNow();
+    }
+
+    /** 一打开就停在「正在播」那一档：等浮层可见、排完版再滚，不然 getTop 还是 0。 */
+    private void scrollEpgToNow() {
+        if (epgSv == null || epgCurRow == null) return;
+        epgSv.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (!epgOn()) return;
+                int top = epgCurRow.getTop();
+                if (top > 0) epgSv.scrollTo(0, Math.max(0, top - Ui.dp(PlayerActivity.this, 6)));
+            }
+        }, 220);
+    }
+
+    private void hideEpgPanel() {
+        if (epgPanel != null) epgPanel.setVisibility(View.GONE);
+    }
+
+    private void buildEpgPanel() {
+        epgPanel = new FrameLayout(this);
+        epgPanel.setBackgroundColor(0x99000000);
+        epgPanel.setOnClickListener(v -> hideEpgPanel());
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(Ui.dp(this, 14), Ui.dp(this, 14), Ui.dp(this, 14), Ui.dp(this, 10));
+        card.setBackground(Ui.round(this, 0xF214161A, 16));
+        card.setOnClickListener(v -> { });
+
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        TextView ti = Ui.label(this, "节目单", 15, Ui.TEXT, true);
+        head.addView(ti, new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView cls = Ui.label(this, "×", 20, 0xFFBFBFC6, false);
+        cls.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 6), 0);
+        cls.setOnClickListener(v -> hideEpgPanel());
+        head.addView(cls);
+        card.addView(head, new LinearLayout.LayoutParams(-1, -2));
+
+        epgHead = Ui.label(this, "", 11, Ui.DIM, false);
+        epgHead.setPadding(0, Ui.dp(this, 2), 0, Ui.dp(this, 8));
+        card.addView(epgHead, new LinearLayout.LayoutParams(-1, -2));
+
+        ScrollView sv = new ScrollView(this);
+        sv.setVerticalScrollBarEnabled(false);
+        epgList = new LinearLayout(this);
+        epgList.setOrientation(LinearLayout.VERTICAL);
+        sv.addView(epgList, new LinearLayout.LayoutParams(-1, -2));
+        int h = Math.min(Ui.dp(this, 430), (int) (getResources().getDisplayMetrics().heightPixels * 0.52f));
+        card.addView(sv, new LinearLayout.LayoutParams(-1, h));
+
+        TextView tip = Ui.label(this, "节目表来自 51zmt · 该频道现在是直播流，播过的档看不了回放", 10, Ui.DIM, false);
+        tip.setGravity(android.view.Gravity.CENTER);
+        tip.setPadding(0, Ui.dp(this, 8), 0, 0);
+        card.addView(tip, new LinearLayout.LayoutParams(-1, -2));
+
+        FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(-1, -2);
+        clp.gravity = android.view.Gravity.CENTER;
+        clp.leftMargin = Ui.dp(this, 18);
+        clp.rightMargin = Ui.dp(this, 18);
+        epgPanel.addView(card, clp);
+        epgPanel.setVisibility(View.GONE);
+        FrameLayout pr = findViewById(R.id.player_root);
+        if (pr != null) pr.addView(epgPanel, new FrameLayout.LayoutParams(-1, -1));
+    }
+
+    private void fillEpgPanel() {
+        if (epgList == null) return;
+        epgList.removeAllViews();
+        final String chName = titleIn;
+        if (epgHead != null) epgHead.setText(chName + " · 今天");
+        java.util.List<String[]> list = Epg.slots(this, chName);
+        if (list == null || list.isEmpty()) {
+            TextView w = Ui.label(this, "正在拉节目表…", 12, Ui.DIM, false);
+            w.setGravity(android.view.Gravity.CENTER);
+            w.setPadding(0, Ui.dp(this, 26), 0, Ui.dp(this, 26));
+            epgList.addView(w, new LinearLayout.LayoutParams(-1, -2));
+            // 缓存里没有就先拉一次，回来了再刷；拉不到就照实说没有节目单
+            Epg.warm(this, java.util.Collections.singletonList(chName), 1, new Runnable() {
+                @Override
+                public void run() {
+                    if (epgOn() && chName.equals(titleIn)) fillEpgPanel();
+                }
+            });
+            return;
+        }
+        int nowMin = nowMinutes();
+        View curRow = null;
+        for (int i = 0; i < list.size(); i++) {
+            String[] s = list.get(i);
+            if (s == null || s.length < 3) continue;
+            // Epg.slots 的元素顺序是 {节目名, 开始, 结束}
+            int st = mins(s[1]);
+            int en = mins(s[2]);
+            if (en <= st) en += 24 * 60;
+            boolean on = nowMin >= st && nowMin < en;
+            boolean past = !on && nowMin >= st;
+            // 播完的档看不了回放，列出来只会让人一直往下翻，直接从「正在播」开列
+            boolean future = nowMin < st;
+            if (!on && !future) continue;
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            row.setPadding(Ui.dp(this, 12), Ui.dp(this, 11), Ui.dp(this, 10), Ui.dp(this, 11));
+            row.setBackground(Ui.round(this, on ? 0x33E0F7F5 : Ui.CARD2, 10));
+
+            TextView t1 = Ui.label(this, s[1], 11, on ? CY : (past ? Ui.SUB : Ui.DIM), false);
+            t1.setWidth(Ui.dp(this, 46));
+            row.addView(t1, new LinearLayout.LayoutParams(Ui.dp(this, 46), -2));
+
+            TextView t2 = Ui.label(this, Epg.plain(s[0]), 13, on ? CY : (past ? 0xFF8E8E96 : 0xFFEFEFF4), on || on);
+            t2.setMaxLines(1);
+            t2.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, -2, 1f);
+            lp2.leftMargin = Ui.dp(this, 10);
+            lp2.rightMargin = Ui.dp(this, 8);
+            row.addView(t2, lp2);
+
+            String tag = on ? "正在播" : (past ? "已播完" : s[2] + " 起");
+            TextView t3 = Ui.label(this, tag, 10, on ? CY : (past ? Ui.DIM : 0xFF9CE3DE), false);
+            t3.setBackground(Ui.round(this, on ? 0x3341E4E0 : Ui.NAV, 8));
+            t3.setPadding(Ui.dp(this, 8), Ui.dp(this, 3), Ui.dp(this, 8), Ui.dp(this, 3));
+            row.addView(t3);
+
+            if (on && curRow == null) curRow = row;
+            final boolean isPast = past;
+            final String pname = Epg.plain(s[0]);
+            row.setOnClickListener(v -> {
+                if (isPast) toastTip("「" + pname + "」已经播完，这个频道只能看直播");
+                else hideEpgPanel();
+            });
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+            rlp.topMargin = Ui.dp(this, 6);
+            epgList.addView(row, rlp);
+        }
+        epgCurRow = curRow;
+        if (epgList.getChildCount() == 0) {
+            TextView w = Ui.label(this, "今天的节目都播完了，明天再来", 12, Ui.DIM, false);
+            w.setGravity(android.view.Gravity.CENTER);
+            w.setPadding(0, Ui.dp(this, 26), 0, Ui.dp(this, 26));
+            epgList.addView(w, new LinearLayout.LayoutParams(-1, -2));
+        }
+    }
+
+    private int nowMinutes() {
+        java.util.Calendar c = java.util.Calendar.getInstance();
+        return c.get(java.util.Calendar.HOUR_OF_DAY) * 60 + c.get(java.util.Calendar.MINUTE);
+    }
+
+    /** "20:21" → 1221；解析不了返回 -1。 */
+    private int mins(String hhmm) {
+        if (hhmm == null) return -1;
+        int p = hhmm.indexOf(':');
+        if (p <= 0) return -1;
+        try {
+            int h = Integer.parseInt(hhmm.substring(0, p).trim());
+            int m = Integer.parseInt(hhmm.substring(p + 1).trim());
+            return h * 60 + m;
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    private void showChPanel() {
+        if (!liveIn) return;
+        if (chList == null || chList.size() < 2) {
+            toastTip("这一组只有一个台");
+            return;
+        }
+        // 台标墙一开就把 OSD 收起来：左下那条小字正好压在卡片左边缘下面，露半截更难看
+        if (osd != null) {
+            osd.animate().cancel();
+            osd.setVisibility(View.GONE);
+        }
+        // 竖屏/横屏两套密度和留白，转屏后必须重建，不然卡片还是老尺寸
+        boolean landNow = getResources().getConfiguration().orientation
+                == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
+        if (chPanel != null && chPanelLand != landNow) {
+            FrameLayout pr0 = findViewById(R.id.player_root);
+            if (pr0 != null) pr0.removeView(chPanel);
+            chPanel = null;
+        }
+        if (chPanel == null) buildChPanel();
+        fillChPanel();
+        chPanel.setVisibility(View.VISIBLE);
+        showControls(false);
+    }
+
+    private void hideChPanel() {
+        if (chPanel != null) chPanel.setVisibility(View.GONE);
+    }
+
+    /** 中央那块「换台」卡片：三列台标墙，点了原地换台，浮层不关，方便连着往下翻。 */
+    private void buildChPanel() {
+        chPanel = new FrameLayout(this);
+        chPanel.setBackgroundColor(0x99000000);
+        chPanel.setOnClickListener(v -> hideChPanel());
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(Ui.dp(this, 12), Ui.dp(this, 12), Ui.dp(this, 12), Ui.dp(this, 10));
+        card.setBackground(Ui.round(this, 0xF214161A, 16));
+        card.setOnClickListener(v -> { });
+
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        TextView ti = Ui.label(this, "换台", 14, Ui.TEXT, true);
+        head.addView(ti, new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView cls = Ui.label(this, "×", 20, 0xFFBFBFC6, false);
+        cls.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 6), 0);
+        cls.setOnClickListener(v -> hideChPanel());
+        head.addView(cls);
+        card.addView(head, new LinearLayout.LayoutParams(-1, -2));
+
+        ScrollView sv = new ScrollView(this);
+        sv.setVerticalScrollBarEnabled(false);
+        chPanelGrid = new LinearLayout(this);
+        chPanelGrid.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams gp = new LinearLayout.LayoutParams(-1, -2);
+        gp.topMargin = Ui.dp(this, 2);
+        sv.addView(chPanelGrid, gp);
+        // 横屏（全屏）时屏幕矮、宽：卡片放宽、列表给到 72% 屏高，纵屏保持原样
+        boolean landNow = getResources().getConfiguration().orientation
+                == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
+        chPanelLand = landNow;
+        int h = Math.min(Ui.dp(this, 420), (int) (getResources().getDisplayMetrics().heightPixels
+                * (landNow ? 0.72f : 0.46f)));
+        card.addView(sv, new LinearLayout.LayoutParams(-1, h));
+
+        TextView tip = Ui.label(this, "点台标原地换台 · 全屏也点「换台」呼出 · 长按画面看节目单", 10, Ui.DIM, false);
+        tip.setGravity(android.view.Gravity.CENTER);
+        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(-1, -2);
+        tp.topMargin = Ui.dp(this, 8);
+        card.addView(tip, tp);
+
+        FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(-1, -2,
+                android.view.Gravity.CENTER);
+        // 横屏改成「两边百分比留白 + 上限宽度」，否则 800dp 宽的卡片上三列台标会拉成大方块
+        cp.leftMargin = Ui.dp(this, landNow ? 60 : 26);
+        cp.rightMargin = Ui.dp(this, landNow ? 60 : 26);
+        chPanel.addView(card, cp);
+        chPanel.setVisibility(View.GONE);
+
+        FrameLayout pr = findViewById(R.id.player_root);
+        if (pr != null) pr.addView(chPanel, new FrameLayout.LayoutParams(-1, -1));
+    }
+
+    private void fillChPanel() {
+        if (chPanelGrid == null || chList == null) return;
+        chPanelGrid.removeAllViews();
+        // 全屏（横屏）铺 6 列，跟电视软件的频道墙一个密度；竖屏保持 3 列
+        final int cols = getResources().getConfiguration().orientation
+                == android.content.res.Configuration.ORIENTATION_LANDSCAPE ? 6 : 3;
+        LinearLayout row = null;
+        for (int i = 0; i < chList.size(); i++) {
+            if (i % cols == 0) {
+                row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-1, -2);
+                rp.topMargin = Ui.dp(this, 6);
+                chPanelGrid.addView(row, rp);
+            }
+            final int idx = i;
+            final Live.Ch ch = chList.get(i);
+            final boolean on = i == chIdx;
+
+            LinearLayout cell = new LinearLayout(this);
+            cell.setOrientation(LinearLayout.VERTICAL);
+            cell.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 5));
+            cell.setBackground(Ui.round(this, on ? 0x3341E4E0 : Ui.CARD2, 10));
+
+            FrameLayout lb = Logos.box(this, ch, 42, 8, tintOf(ch.name), 13,
+                    on ? 0xFF41E4E0 : 0xFFEFEFF4, true);
+            if (on) lb.setBackground(Ui.stroke(this, 0x3341E4E0, 0xFF41E4E0, 8, 1));
+            cell.addView(lb, new LinearLayout.LayoutParams(-1, Ui.dp(this, 42)));
+
+            TextView nm = Ui.label(this, ch.name, 9,
+                    on ? 0xFF41E4E0 : 0xFFBFBFC6, on);
+            nm.setGravity(android.view.Gravity.CENTER);
+            nm.setSingleLine(true);
+            nm.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(-1, -2);
+            np.topMargin = Ui.dp(this, 3);
+            cell.addView(nm, np);
+
+            // 点台标：原地换台，换完把台标墙收掉，别让人再点一次 × 才看见画面
+            cell.setOnClickListener(v -> {
+                switchTo(idx);
+                hideChPanel();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1f);
+            if (i % cols != 0) lp.leftMargin = Ui.dp(this, 6);
+            row.addView(cell, lp);
+        }
+        int rest = (cols - chList.size() % cols) % cols;
+        for (int i = 0; i < rest; i++) {
+            View blank = new View(this);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, 1, 1f);
+            lp.leftMargin = Ui.dp(this, 6);
+            row.addView(blank, lp);
+        }
+        // 遥控器：台标墙的格子要能走方向键，打开时焦点直接落在当前台上
+        if (Tv.on(this)) {
+            Focus.watch(chPanelGrid);
+            final int focusIdx = chIdx;
+            chPanelGrid.post(() -> {
+                View r = chPanelGrid.getChildAt(focusIdx / cols);
+                if (r instanceof android.view.ViewGroup) {
+                    android.view.ViewGroup rg = (android.view.ViewGroup) r;
+                    int idxInRow = focusIdx % cols;
+                    if (idxInRow < rg.getChildCount()) rg.getChildAt(idxInRow).requestFocus();
+                }
+            });
+        }
+        // 当前台那颗滚到能看见的位置：切到第 60 台的台标墙不该还停在第一行
+        final int sel = chIdx;
+        if (sel > 0) {
+            final ScrollView sv = (ScrollView) chPanelGrid.getParent();
+            sv.post(() -> {
+                View cell = chPanelGrid.getChildAt(sel / cols);
+                if (cell != null) sv.smoothScrollTo(0, Math.max(0, cell.getTop() - Ui.dp(this, 12)));
+            });
+        }
+    }
+
+    /** 左下角 OSD：台名 + 序号，闪 2.6 秒自己淡出，不挡画面。 */
+    private void flashOsd(String txt) {
+        if (videoFrame == null) return;
+        if (osd == null) {
+            osd = Ui.label(this, "", 11, 0xF2FFFFFF, false);
+            osd.setPadding(Ui.dp(this, 8), Ui.dp(this, 5), Ui.dp(this, 8), Ui.dp(this, 5));
+            osd.setBackground(Ui.round(this, 0x99000000, 7));
+            osd.setVisibility(View.GONE);
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, -2,
+                    android.view.Gravity.START | android.view.Gravity.BOTTOM);
+            lp.leftMargin = Ui.dp(this, 10);
+            lp.bottomMargin = Ui.dp(this, 10);
+            ((FrameLayout) videoFrame).addView(osd, lp);
+        }
+        osd.setText(txt);
+        osd.setVisibility(View.VISIBLE);
+        osd.setAlpha(1f);
+        osd.animate().cancel();
+        osd.animate().alpha(0f).setStartDelay(2600).setDuration(420).start();
+    }
+
+    private String abbr(String name) {
+        if (name == null || name.isEmpty()) return "TV";
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("(?i)CCTV[- ]?(\\d+\\+?)").matcher(name);
+        if (m.find()) return "C" + m.group(1);
+        String s = name.replaceAll("[^0-9A-Za-z\\u4e00-\\u9fa5]", "");
+        if (s.isEmpty()) return "TV";
+        return s.length() > 2 ? s.substring(0, 2) : s;
+    }
+
+    private int tintOf(String name) {
+        int[] pal = {0xFF243040, 0xFF33261F, 0xFF1F3330, 0xFF2C2440, 0xFF3A2A2A, 0xFF20303A};
+        int h = name == null ? 0 : name.hashCode();
+        return pal[Math.abs(h) % pal.length];
     }
 
     /** 播放页 -> 明文 m3u8，再交给 ExoPlayer。 */
@@ -1209,6 +2004,8 @@ public class PlayerActivity extends Activity {
         } else {
             ms = new ProgressiveMediaSource.Factory(ds).createMediaSource(MediaItem.fromUri(url));
         }
+        lastDs = ds;
+        hlsRetry = url.contains(".m3u8");
 
         // 提速第二刀：缓冲窗口收紧。默认要攒 2.5 秒才起播，这里直播 0.8 秒、点播 2 秒就出画面。
         com.google.android.exoplayer2.DefaultLoadControl lc =
@@ -1219,7 +2016,14 @@ public class PlayerActivity extends Activity {
                                 liveIn ? 2000 : 4000)
                         .setTargetBufferBytes(liveIn ? 8 * 1024 * 1024 : 24 * 1024 * 1024)
                         .build();
-        player = new ExoPlayer.Builder(this).setLoadControl(lc).build();
+        player = new ExoPlayer.Builder(this).setLoadControl(lc)
+                .setRenderersFactory(new Mp2Factory(this)).build();
+        // 音频属性必须显式声明并接管音频焦点：否则别家 App 在后台播的时候我们照样出声，
+        // 用户在首页/后台听到声音却找不到是哪个视频。带上焦点后，别的 App 一播我们就自动让路。
+        player.setAudioAttributes(new com.google.android.exoplayer2.audio.AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                .build(), true);
         player.setVideoScalingMode(C.VIDEO_SCALING_MODE_SCALE_TO_FIT);
         player.setVideoSurfaceView(surface);
         player.setPlaybackSpeed(speeds[speedIdx]);
@@ -1287,6 +2091,16 @@ public class PlayerActivity extends Activity {
                 Log.w("qingbo", "play err " + e.getErrorCodeName() + " / " + why + " / " + url
                         + (c == null ? "" : " / " + c.getMessage()));
                 playBtn.setImageResource(R.drawable.ic_play);
+                // 短链直播源：先按普通文件播必然报解析错，这里改成 HLS 再试一次，别急着标「播不了」
+                if (liveIn && !hlsRetry && lastDs != null && url != null && !url.contains(".m3u8")) {
+                    hlsRetry = true;
+                    Log.i("qingbo", "retry as hls " + url);
+                    player.setMediaSource(new HlsMediaSource.Factory(lastDs)
+                            .createMediaSource(MediaItem.fromUri(url)));
+                    player.prepare();
+                    player.setPlayWhenReady(true);
+                    return;
+                }
                 autoSwitchLine("播放出错（" + e.getErrorCodeName() + "）");
             }
         });
@@ -1296,6 +2110,273 @@ public class PlayerActivity extends Activity {
         player.setPlayWhenReady(true);
         playBtn.setImageResource(R.drawable.ic_pause);
         saveHist();
+    }
+
+    /**
+     * 港澳台的伴音是 MPEG-1 Layer II（audio/mpeg-L2）。手机系统只登记了 MP3 解码器，
+     * 而 Google 的 MP3 核解不了 Layer II（实测 configure 后第一帧就抛 IllegalStateException），
+     * 所以「有画面没声音」。这里自带一个纯 Java 的 Layer II 解码器（jlayer，随包打进 libs/jlayer.jar），
+     * 把 ExoPlayer 抽出来的 MP2 帧解成 PCM，直接写进自己的 AudioTrack，绕开系统解码器。
+     */
+    private static final class Mp2Renderer extends com.google.android.exoplayer2.BaseRenderer {
+        private static final int QUEUE_MAX = 60;
+        private final java.util.concurrent.LinkedBlockingQueue<byte[]> queue =
+                new java.util.concurrent.LinkedBlockingQueue<byte[]>();
+        private final com.google.android.exoplayer2.decoder.DecoderInputBuffer inBuf =
+                new com.google.android.exoplayer2.decoder.DecoderInputBuffer(
+                        com.google.android.exoplayer2.decoder.DecoderInputBuffer.BUFFER_REPLACEMENT_MODE_NORMAL);
+        private volatile boolean running = false;
+        private Thread worker;
+        private android.media.AudioTrack track;
+        private int sampleRate = 48000;
+        private int channels = 2;
+        private boolean inputEnded = false;
+
+        private final android.content.Context appCtx;
+
+        Mp2Renderer(android.content.Context c) {
+            super(C.TRACK_TYPE_AUDIO);
+            this.appCtx = c == null ? null : c.getApplicationContext();
+        }
+
+        private static boolean isMp2(com.google.android.exoplayer2.Format f) {
+            return f.sampleMimeType != null && f.sampleMimeType.equals(MimeTypes.AUDIO_MPEG_L2);
+        }
+
+        @Override public String getName() { return "Mp2Renderer"; }
+
+        @Override public int supportsFormat(com.google.android.exoplayer2.Format f) {
+            return isMp2(f) ? C.FORMAT_HANDLED : C.FORMAT_UNSUPPORTED_TYPE;
+        }
+
+        @Override protected void onStreamChanged(com.google.android.exoplayer2.Format[] formats,
+                long startPositionUs, long offsetUs) {
+            if (formats != null && formats.length > 0 && formats[0] != null) {
+                if (formats[0].sampleRate > 0) sampleRate = formats[0].sampleRate;
+                if (formats[0].channelCount > 0) channels = formats[0].channelCount;
+            }
+        }
+
+        @Override protected void onPositionReset(long positionUs, boolean joining) {
+            queue.clear();
+            inputEnded = false;
+            if (track != null) {
+                try { track.pause(); track.flush(); } catch (Throwable ignored) { }
+            }
+        }
+
+        @Override protected void onEnabled(boolean joining, boolean mayRenderStartOfStream) {
+            ensureTrack();
+            // 解码线程在 enable 阶段就起来：等 onStarted 再起会因为队列先被填满而永远等不到启动
+            startWorker();
+            if (track != null) { try { track.play(); } catch (Throwable ignored) { } }
+        }
+
+        @Override protected void onStarted() {
+            ensureTrack();
+            if (track != null) { try { track.play(); } catch (Throwable ignored) { } }
+            startWorker();
+        }
+
+        @Override protected void onStopped() {
+            if (track != null) { try { track.pause(); } catch (Throwable ignored) { } }
+            stopWorker();
+        }
+
+        @Override protected void onDisabled() {
+            stopWorker();
+            releaseTrack();
+        }
+
+        @Override public void render(long positionUs, long elapsedRealtimeUs)
+                throws com.google.android.exoplayer2.ExoPlaybackException {
+            if (queue.size() >= QUEUE_MAX) return;
+            for (int i = 0; i < QUEUE_MAX * 2 && queue.size() < QUEUE_MAX; i++) {
+                inBuf.clear();
+                int r = readSource(getFormatHolder(), inBuf, 0);
+                if (r == C.RESULT_FORMAT_READ) {
+                    com.google.android.exoplayer2.Format f = getFormatHolder().format;
+                    if (f != null && f.sampleRate > 0 && f.channelCount > 0
+                            && (f.sampleRate != sampleRate || f.channelCount != channels)) {
+                        sampleRate = f.sampleRate;
+                        channels = f.channelCount;
+                        restartTrack();
+                    }
+                } else if (r == C.RESULT_BUFFER_READ) {
+                    // 关键：readSource 交回来的是「写模式」buffer（position=已写字节数），
+                    // 必须先 flip 成读模式，否则 remaining() 恒为 0，样本被整包丢掉 = 有画面没声音
+                    inBuf.flip();
+                    java.nio.ByteBuffer d = inBuf.data;
+                    if (d != null && d.remaining() > 0 && track != null) {
+                        byte[] arr = new byte[d.remaining()];
+                        d.get(arr);
+                        queue.offer(arr);
+                    }
+                    if (inBuf.isEndOfStream()) { inputEnded = true; break; }
+                } else {
+                    break;
+                }
+            }
+        }
+
+        @Override public boolean isReady() {
+            // 永远 ready：音频进度交给系统 AudioTrack 自己按采样率走，
+            // 一旦因为我们队列满而返回 false，播放器会等音频就绪，整条流就卡住不再启动
+            return true;
+        }
+
+        @Override public boolean isEnded() { return inputEnded && queue.isEmpty(); }
+
+        private synchronized void ensureTrack() {
+            if (track != null) return;
+            int sr = sampleRate > 0 ? sampleRate : 48000;
+            int ch = channels >= 2 ? 2 : 1;
+            int mask = ch == 2 ? android.media.AudioFormat.CHANNEL_OUT_STEREO
+                    : android.media.AudioFormat.CHANNEL_OUT_MONO;
+            int min = android.media.AudioTrack.getMinBufferSize(sr, mask,
+                    android.media.AudioFormat.ENCODING_PCM_16BIT);
+            int bytes = Math.max(min * 2, sr * 2 * ch * 2);
+            try {
+                track = new android.media.AudioTrack.Builder()
+                        .setAudioAttributes(new android.media.AudioAttributes.Builder()
+                                .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
+                                .build())
+                        .setAudioFormat(new android.media.AudioFormat.Builder()
+                                .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(sr)
+                                .setChannelMask(mask)
+                                .build())
+                        .setBufferSizeInBytes(bytes)
+                        .setTransferMode(android.media.AudioTrack.MODE_STREAM)
+                        .build();
+            } catch (Throwable t) {
+                track = null;
+            }
+        }
+
+        private synchronized void releaseTrack() {
+            if (track == null) return;
+            try { track.pause(); track.flush(); } catch (Throwable ignored) { }
+            try { track.release(); } catch (Throwable ignored) { }
+            track = null;
+        }
+
+        private void restartTrack() {
+            stopWorker();
+            releaseTrack();
+            ensureTrack();
+            if (track != null) { try { track.play(); } catch (Throwable ignored) { } }
+            startWorker();
+        }
+
+        private synchronized void startWorker() {
+            if (worker != null || track == null) return;
+            running = true;
+            worker = new Thread(new Runnable() { @Override public void run() { decodeLoop(); } }, "mp2-audio");
+            worker.setPriority(Thread.NORM_PRIORITY + 1);
+            worker.start();
+        }
+
+        private synchronized void stopWorker() {
+            running = false;
+            Thread t = worker;
+            worker = null;
+            if (t != null) {
+                try { t.interrupt(); } catch (Throwable ignored) { }
+                try { t.join(600); } catch (Throwable ignored) { }
+            }
+        }
+
+        private void decodeLoop() {
+            javazoom.jl.decoder.Bitstream bs = null;
+            int frames = 0;
+            int wrote = 0;
+            try {
+                if (appCtx != null) {
+                    javazoom.jl.decoder.JavaLayerUtils.setHook(
+                            new javazoom.jl.decoder.JavaLayerHook() {
+                                @Override public java.io.InputStream getResourceAsStream(String n) {
+                                    try {
+                                        return appCtx.getAssets().open("jl/" + n);
+                                    } catch (Throwable t) {
+                                        return null;
+                                    }
+                                }
+                            });
+                }
+                bs = new javazoom.jl.decoder.Bitstream(new QueueIn());
+                javazoom.jl.decoder.Decoder dec = new javazoom.jl.decoder.Decoder();
+                javazoom.jl.decoder.SampleBuffer sb =
+                        new javazoom.jl.decoder.SampleBuffer(sampleRate, channels >= 2 ? 2 : 1);
+                dec.setOutputBuffer(sb);
+                while (running) {
+                    javazoom.jl.decoder.Header h = bs.readFrame();
+                    if (h == null) break;
+                    dec.decodeFrame(h, bs);
+                    int n = sb.getBufferLength();
+                    short[] buf = sb.getBuffer();
+                    if (n > 0 && track != null) {
+                        int w = track.write(buf, 0, Math.min(n, buf.length));
+                        if (w < 0) break;
+                        wrote += w;
+                    }
+                    frames++;
+                    sb.clear_buffer();
+                    bs.closeFrame();
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (bs != null) { try { bs.close(); } catch (Throwable ignored) { } }
+            }
+        }
+
+        /** 把队列里的 MP2 帧拼成一条连续字节流喂给 jlayer。 */
+        private final class QueueIn extends java.io.InputStream {
+            private byte[] cur;
+            private int pos;
+
+            @Override public int read() {
+                if (!fill()) return -1;
+                return cur[pos++] & 0xff;
+            }
+
+            @Override public int read(byte[] b, int off, int len) {
+                if (len == 0) return 0;
+                if (!fill()) return -1;
+                int n = Math.min(len, cur.length - pos);
+                System.arraycopy(cur, pos, b, off, n);
+                pos += n;
+                return n;
+            }
+
+            private boolean fill() {
+                while (cur == null || pos >= cur.length) {
+                    try {
+                        byte[] nxt = queue.poll(120, java.util.concurrent.TimeUnit.MILLISECONDS);
+                        if (nxt != null) { cur = nxt; pos = 0; return true; }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return false;
+                    }
+                    if (!running) return false;
+                }
+                return true;
+            }
+        }
+    }
+
+    private static final class Mp2Factory extends com.google.android.exoplayer2.DefaultRenderersFactory {
+        Mp2Factory(android.content.Context c) { super(c); }
+
+        @Override
+        protected void buildAudioRenderers(android.content.Context ctx, int mode,
+                MediaCodecSelector sel, boolean fallback, AudioSink sink, android.os.Handler h,
+                AudioRendererEventListener l, java.util.ArrayList<com.google.android.exoplayer2.Renderer> out) {
+            // 自己解 MP2 的渲染器优先；AAC / MP3 这类照旧交给 ExoPlayer 标准解码器。
+            out.add(new Mp2Renderer(ctx));
+            super.buildAudioRenderers(ctx, mode, sel, fallback, sink, h, l, out);
+        }
     }
 
     /** 视频 CDN 走自签证书，只在本进程放行，不影响系统其它请求。 */
@@ -1351,6 +2432,16 @@ public class PlayerActivity extends Activity {
         super.onPause();
         saveHist();
         if (player != null) player.pause();
+    }
+
+    /** 退到后台/被其它页面盖住一律静音停住，绝不留一条「看不见的声音」在后台跑。 */
+    @Override
+    protected void onStop() {
+        super.onStop();
+        if (player != null && !isChangingConfigurations()) {
+            player.pause();
+            player.setPlayWhenReady(false);
+        }
     }
 
     @Override

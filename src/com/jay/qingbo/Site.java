@@ -160,7 +160,12 @@ public final class Site {
     /** 播放页里 playSource = { src: "..." } 是明文。 */
     public static String resolve(String playUrl) throws IOException {
         // 直链兜底：已经是明文媒体地址就不再过站点解析
-        if (playUrl != null && (playUrl.contains(".m3u8") || playUrl.contains(".mp4"))) return playUrl;
+        // （爱奇艺抓出来的是整集 .ts?key=…、有些源给 .flv/.mkv，都得原样交给播放器）
+        if (playUrl != null
+                && (playUrl.contains(".m3u8") || playUrl.contains(".mp4")
+                || playUrl.contains(".ts?") || playUrl.contains(".ts#")
+                || playUrl.endsWith(".ts") || playUrl.contains(".flv")
+                || playUrl.contains(".mkv") || playUrl.contains(".m4a"))) return playUrl;
         String html = Net.get(playUrl, Net.BASE + "/");
         String r = matchSource(html);
         Log.i("qingbo", "resolve " + playUrl + " html=" + (html == null ? -1 : html.length()) + " -> [" + r + "]");
@@ -207,6 +212,7 @@ public final class Site {
             {"动漫", "/channel/3.html"},
             {"综艺纪录", "/channel/4.html"},
             {"B站", ""},
+            {"爱奇艺", ""},
     };
 
     /**
@@ -227,8 +233,25 @@ public final class Site {
 
     private static final String TOPIC_KEY = "/__topic_index";     // 专题索引的缓存键（不是真路径）
     private static final long TOPIC_TTL = 3 * 60 * 60 * 1000L;
-    private static List<Item> topicIdx;
+    private static volatile List<Item> topicIdx;
     private static long topicAt;
+
+    /**
+     * 界面线程专用：只吃内存/磁盘缓存，绝不进 topicIndex 那把锁。
+     * topicIndex() 是 synchronized，后台预热线程抓官网时会在锁内待好几秒，
+     * 主线程一调就干等，首页渲染直接被拖到 ANR（冷启动实测 8 秒 input 超时）。
+     */
+    private static List<Item> topicIndexUi() {
+        if (Looper.myLooper() != Looper.getMainLooper()) return topicIndex();
+        List<Item> fast = topicIdx;
+        if (fast != null && !fast.isEmpty()) return fast;
+        List<Item> c = Cache.read(TOPIC_KEY);
+        if (c != null && !c.isEmpty()) {
+            topicIdx = c;
+            return c;
+        }
+        return new ArrayList<>();
+    }
 
     /** 官网专题总览的索引：拿到就落盘，3 小时内不重复请求，失败一律用旧缓存。 */
     public static synchronized List<Item> topicIndex() {
@@ -291,7 +314,7 @@ public final class Site {
             }
         }
         if (keys == null) keys = new String[]{name};
-        List<Item> all = topicIndex();
+        List<Item> all = topicIndexUi();
         final List<Item> hit = new ArrayList<>();
         for (Item t : all) {
             if (t == null || t.title == null) continue;
@@ -318,7 +341,7 @@ public final class Site {
     public static String[][] homeTopicRows() {
         String[] keys = null;
         for (String[] r : TOPIC_RULES) if (r[0].equals("推荐")) keys = Arrays.copyOfRange(r, 1, r.length);
-        List<Item> all = topicIndex();
+        List<Item> all = topicIndexUi();
         final List<Item> hit = new ArrayList<>();
         for (Item t : all) {
             if (t == null || t.title == null) continue;

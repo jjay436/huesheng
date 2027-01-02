@@ -91,8 +91,19 @@ public final class Live {
             "https://gh-proxy.com/https://raw.githubusercontent.com/vbskycn/iptv/master/tv/iptv4.m3u",
             "https://ghproxy.net/https://raw.githubusercontent.com/vbskycn/iptv/master/tv/iptv4.m3u",
             "https://raw.githubusercontent.com/vbskycn/iptv/master/tv/iptv4.m3u",
-            "https://cdn.jsdelivr.net/gh/fanmingming/live@main/tv/m3u/ipv6.m3u"
+            // fanmingming 的 ipv6.m3u 全是 [2409:8087:…] 这种中国移动 IPTV 内网地址，
+            // 家宽/别的运营商点开必黑，已换成本地 assets 里实测过的央视补源
+            "https://cdn.jsdelivr.net/gh/fanmingming/live@main/tv/m3u/itv.m3u",
+            "https://gh-proxy.com/https://raw.githubusercontent.com/fanmingming/live/main/tv/m3u/itv.m3u"
     };
+
+    /** 随包走、不依赖网络的补充清单：官方直连骨干 + 境外/港台精选 + 实测过的央视补源。 */
+    private static final String[] ASSETS = {"live_gitv.m3u", "live_prov.m3u", "live_intl.m3u", "live_extra.m3u"};
+
+    /** 官方直连网关（移动 gitv 公共中转）：央视 17 台 + 卫视 31 台，实测单分片 7MB/s。 */
+    public static boolean onGitv(String u) {
+        return u != null && u.toLowerCase().contains("cmsrict.com/gitv_live");
+    }
 
     /**
      * 平台类「一起看」轮播源：虎牙 / 斗鱼把一批电影、剧集、动漫做成 24 小时轮播台。
@@ -107,8 +118,12 @@ public final class Live {
 
     private static final String CACHE = "live_source.cache";
     private static final long TTL = 6L * 60L * 60L * 1000L;
+    /** 虚拟分组：所有电视台一把抓，找台时不用先猜它在哪个分类。 */
+    public static final String ALL = "全部电台";
+
     private static final String[] GROUP_ORDER = {
-            "央视频道", "卫视频道", "地方频道", "港澳台", "体育", "影视", "纪录", "少儿", "平台", "其它"
+            "央视频道", "卫视频道", "地方频道", "港澳台", "日韩", "国际",
+            "体育", "影视", "纪录", "少儿", "B站直播", "其它"
     };
 
     /**
@@ -174,6 +189,7 @@ public final class Live {
         List<String> out = new ArrayList<String>();
         synchronized (LOCK) {
             List<Ch> all = new ArrayList<Ch>(TV);
+            if (!all.isEmpty()) out.add(ALL);
             for (String g : GROUP_ORDER) {
                 for (Ch ch : all) {
                     if (g.equals(ch.group)) {
@@ -193,9 +209,16 @@ public final class Live {
         List<Ch> out = new ArrayList<Ch>();
         synchronized (LOCK) {
             for (Ch ch : TV) {
-                if (group == null || group.equals(ch.group)) out.add(ch);
+                if (ALL.equals(group)) {
+                    // 全部电台只收电视台，B 站的直播间在它自己的分类里，别混进来
+                    if (!ch.bili()) out.add(ch);
+                } else if (group == null || group.equals(ch.group)) {
+                    out.add(ch);
+                }
             }
         }
+        // 多个源并发回来的顺序每次都不一样，排一下台名，CCTV-1/2/3 才固定
+        Collections.sort(out, byName());
         return out;
     }
 
@@ -260,6 +283,155 @@ public final class Live {
     }
 
     /** 同名频道的全部可用地址，第一条是主地址；主地址坏了按顺序往下试。 */
+    /** 中国移动魔百和/IPTV 内网专用地址：非移动宽带基本连不上，排到最后再试。 */
+    public static boolean iptvOnly(String u) {
+        if (u == null) return false;
+        String h = u.toLowerCase();
+        return h.contains("cmvideo.cn") || h.contains("chinamobile.com")
+                || h.contains("2409:") || h.contains("gslbserv.itv");
+    }
+
+    /** 单条地址探活：GET 读首字节，比 HEAD 更兼容 IPTV 服务器。 */
+    private static boolean probeAlive(String url) {
+        HttpURLConnection conn = null;
+        try {
+            URL u = new URL(url);
+            Proxy p = Net.proxyOrNull();
+            conn = p == null ? (HttpURLConnection) u.openConnection() : (HttpURLConnection) u.openConnection(p);
+            conn.setConnectTimeout(1200);
+            conn.setReadTimeout(1200);
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("User-Agent", Net.UA);
+            conn.setRequestProperty("Range", "bytes=0-512");
+            int code = conn.getResponseCode();
+            if (code / 100 != 2 && code / 100 != 3) return false;
+            java.io.InputStream in = conn.getInputStream();
+            byte[] buf = new byte[4096];
+            int n = in.read(buf);
+            in.close();
+            if (n <= 0) return false;
+            String head = new String(buf, 0, n, "UTF-8");
+            if (!head.contains("#EXTM3U")) return true;
+            // 是播放列表：光能读 m3u8 不算活，必须真拉得到第一个分片
+            String seg = null;
+            for (String ln : head.split("\n")) {
+                ln = ln.trim();
+                if (ln.startsWith("http")) {
+                    seg = ln;
+                    break;
+                }
+            }
+            if (seg == null) return false;
+            return segAlive(seg);
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            if (conn != null) {
+                try {
+                    conn.disconnect();
+                } catch (Throwable ignore) {
+                }
+            }
+        }
+    }
+
+    /** 拉一个分片才算真活（很多源 m3u8 能读、分片在内网或早失效）。 */
+    private static boolean segAlive(String seg) {
+        HttpURLConnection conn = null;
+        try {
+            URL u = new URL(seg);
+            Proxy p = Net.proxyOrNull();
+            conn = p == null ? (HttpURLConnection) u.openConnection() : (HttpURLConnection) u.openConnection(p);
+            conn.setConnectTimeout(1500);
+            conn.setReadTimeout(1800);
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("User-Agent", Net.UA);
+            conn.setRequestProperty("Range", "bytes=0-32768");
+            int code = conn.getResponseCode();
+            if (code / 100 != 2) return false;
+            java.io.InputStream in = conn.getInputStream();
+            byte[] buf = new byte[1024];
+            int n = in.read(buf);
+            in.close();
+            return n > 0;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            if (conn != null) {
+                try {
+                    conn.disconnect();
+                } catch (Throwable ignore) {
+                }
+            }
+        }
+    }
+
+    /**
+     * 起播选路：对前 k 个地址并发测速，最快的排第一，IPTV 内网地址一律沉底。
+     * 实测下来这一下比"先起播再等 8 秒超时轮换"快得多。
+     */
+    public static List<String> speedOrder(String name, String cur, int k) {
+        List<String> all = altsOf(name);
+        if (cur != null && !cur.isEmpty() && !all.contains(cur)) all.add(0, cur);
+        if (all.isEmpty()) return all;
+        // 先按"是否 IPTV 内网"分组，通吃的公网地址优先参与测速
+        List<String> pub = new ArrayList<String>();
+        List<String> iptv = new ArrayList<String>();
+        for (String u : all) {
+            if (iptvOnly(u)) iptv.add(u);
+            else pub.add(u);
+        }
+        List<String> ordered = new ArrayList<String>(pub);
+        ordered.addAll(iptv);
+        if (ordered.size() < 2) return ordered;
+        int n = Math.min(k, ordered.size());
+        final Map<String, Long> cost = new HashMap<String, Long>();
+        final CountDownLatch cd = new CountDownLatch(n);
+        for (int i = 0; i < n; i++) {
+            final String u = ordered.get(i);
+            Thread t = new Thread() {
+                @Override
+                public void run() {
+                    long t0 = System.currentTimeMillis();
+                    boolean ok = probeAlive(u);
+                    cost.put(u, ok ? Math.max(1L, System.currentTimeMillis() - t0) : 99999L);
+                    cd.countDown();
+                }
+            };
+            t.setDaemon(true);
+            t.start();
+        }
+        try {
+            cd.await(1400L, TimeUnit.MILLISECONDS);
+        } catch (Throwable ignore) {
+        }
+        final List<String> head = new ArrayList<String>(ordered.subList(0, n));
+        Collections.sort(head, new Comparator<String>() {
+            @Override
+            public int compare(String a, String b) {
+                long ca = cost.containsKey(a) ? cost.get(a) : 99999L;
+                long cb = cost.containsKey(b) ? cost.get(b) : 99999L;
+                return ca < cb ? -1 : (ca > cb ? 1 : 0);
+            }
+        });
+        boolean any = false;
+        for (String u : head) {
+            Long c = cost.get(u);
+            if (c != null && c < 99999L) {
+                any = true;
+                break;
+            }
+        }
+        List<String> out = new ArrayList<String>();
+        if (any) out.addAll(head);
+        else out.addAll(ordered.subList(0, n));
+        for (int i = n; i < ordered.size(); i++) out.add(ordered.get(i));
+        Log.i("qingbo", "live pick " + name + " -> " + out.get(0) + " (tested " + n + ")");
+        return out;
+    }
+
     public static List<String> altsOf(String name) {
         synchronized (LOCK) {
             List<String> v = ALTS.get(normKey(name));
@@ -275,9 +447,22 @@ public final class Live {
     public static String normKey(String name) {
         String s = name == null ? "" : name.trim().toUpperCase();
         s = s.replace(" ", "").replace("\u3000", "").replace("-", "").replace("_", "");
+        // 别的源爱在台名后挂画质词（CCTV 1 50 FPS / CCTV 16 4K HEVC），不先剥掉会被
+        // CCTV 正则贪婪吃成 CCTV150、CCTV164K，同一个台就分成好几条。
+        // 帧率用定长串直接删（"150FPS" 里删掉 "50FPS" 正好剩 CCTV1），
+        // 其余后缀循环剥，直到不再变化（4K HEVC 这种叠两层）。
+        s = s.replace("50FPS", "").replace("25FPS", "").replace("60FPS", "")
+             .replace("30FPS", "").replace("FPS", "");
+        String pre;
+        do {
+            pre = s;
+            s = s.replaceAll("(高清版|高清|超清|标清|蓝光|HEVC|H265|H264|AVC|UHD|HDR|4K|8K|FHD|HD|SD|IPV6|IPV4)$", "");
+        } while (!s.equals(pre));
         java.util.regex.Matcher m = CCTV.matcher(s);
         if (m.find()) return "CCTV" + m.group(1);
-        s = s.replaceAll("(高清|超清|标清|蓝光|高清版|HDR|4K|8K|FHD|HD|SD|IPV6|IPV4)$", "");
+        if (s.length() > 2) {
+            s = s.replaceAll("(高清版|高清|超清|标清|蓝光|HEVC|H265|H264|AVC|UHD|HDR|4K|8K|FHD|HD|SD)$", "");
+        }
         return s;
     }
 
@@ -336,9 +521,11 @@ public final class Live {
      * 播不出来的台：某个频道在本机把全部备用地址都试过还是失败，就记一笔，列表里标「播不了」。
      * 24 小时后自动过期重试（源站修好了还能自己恢复）；播成功一次就立刻清掉。
      */
-    private static final String BAD_KEY = "liveBad";
+    // 键名带版本：之前那批 CCTV 台是被移动内网源误判成「播不了」的，换个键让旧标记整体作废
+    private static final String BAD_KEY = "liveBad3";
     private static final long BAD_TTL = 24L * 60L * 60L * 1000L;
-    private static final Map<String, Long> BAD = new LinkedHashMap<String, Long>();
+    /** key -> "时间戳|地址指纹"。指纹变了（源站换地址/补了新源）就自动作废标记，不必等 24 小时。 */
+    private static final Map<String, String> BAD = new LinkedHashMap<String, String>();
     private static volatile boolean badLoaded = false;
 
     private static SharedPreferences sp(Context c) {
@@ -354,10 +541,9 @@ public final class Live {
             for (String ln : s.split("\n")) {
                 int i = ln.lastIndexOf('\t');
                 if (i <= 0) continue;
-                try {
-                    BAD.put(ln.substring(0, i), Long.parseLong(ln.substring(i + 1)));
-                } catch (Throwable ignore) {
-                }
+                String ts = ln.substring(i + 1).trim();
+                if (ts.isEmpty()) continue;
+                BAD.put(ln.substring(0, i), ts);
             }
         } catch (Throwable t) {
             Log.w("qingbo", "liveBad load fail " + t);
@@ -366,7 +552,7 @@ public final class Live {
 
     private static void saveBad(Context c) {
         StringBuilder sb = new StringBuilder();
-        for (Map.Entry<String, Long> e : BAD.entrySet()) {
+        for (Map.Entry<String, String> e : BAD.entrySet()) {
             if (sb.length() > 0) sb.append('\n');
             sb.append(e.getKey()).append('\t').append(e.getValue());
         }
@@ -381,9 +567,19 @@ public final class Live {
         if (name == null || name.isEmpty()) return false;
         loadBad(c);
         String k = normKey(name);
-        Long at = BAD.get(k);
-        if (at == null) return false;
-        if (System.currentTimeMillis() - at > BAD_TTL) {
+        String v = BAD.get(k);
+        if (v == null) return false;
+        int i = v.indexOf('|');
+        String ts = i < 0 ? v : v.substring(0, i);
+        String fp = i < 0 ? "" : v.substring(i + 1);
+        long at = 0L;
+        try {
+            at = Long.parseLong(ts);
+        } catch (Throwable ignore) {
+        }
+        // 地址集合换过了：说明源站更新或补了新地址，旧结论作废，让它重新试一次
+        String now = fpOf(k);
+        if ((!fp.isEmpty() && !fp.equals(now)) || System.currentTimeMillis() - at > BAD_TTL) {
             BAD.remove(k);
             saveBad(c);
             return false;
@@ -391,10 +587,20 @@ public final class Live {
         return true;
     }
 
+    /** 该台全部备用地址的指纹，用来判断源有没有变。 */
+    private static String fpOf(String key) {
+        List<String> a = ALTS.get(key);
+        if (a == null || a.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        for (String u : a) sb.append(u.hashCode()).append(',');
+        return Integer.toHexString(sb.toString().hashCode());
+    }
+
     public static void markBad(Context c, String name) {
         if (c == null || name == null || name.isEmpty()) return;
         loadBad(c);
-        BAD.put(normKey(name), System.currentTimeMillis());
+        String k = normKey(name);
+        BAD.put(k, System.currentTimeMillis() + "|" + fpOf(k));
         saveBad(c);
         Log.i("qingbo", "live bad mark " + name);
     }
@@ -466,21 +672,8 @@ public final class Live {
 
         final boolean v6 = hasIPv6();
         final List<List<Ch>> parts = Collections.synchronizedList(new ArrayList<List<Ch>>());
-        final List<Ch> plat = Collections.synchronizedList(new ArrayList<Ch>());
-        final CountDownLatch latch = new CountDownLatch(src.size() + PLATFORM.length);
-        // 平台类「一起看」源跟电视台同一批并发去拉，单独归到「平台」组，不混进电视台那 9 组
-        for (final String s : PLATFORM) {
-            new Thread(() -> {
-                try {
-                    String body = httpGet(s, 15000);
-                    plat.addAll(parsePlatform(body));
-                } catch (Throwable t) {
-                    Log.w("qingbo", "live plat fail " + s + " / " + t);
-                } finally {
-                    latch.countDown();
-                }
-            }).start();
-        }
+        final CountDownLatch latch = new CountDownLatch(src.size());
+        // 「平台」组不再取虎牙/斗鱼的一起看轮播：直播里的平台内容只留 B 站直播间（见 syncBili）
         for (final String s : src) {
             new Thread(() -> {
                 try {
@@ -494,20 +687,96 @@ public final class Live {
                 }
             }).start();
         }
+        // 随包走的清单先顶上：远程源慢的时候（本机实测 10~20 秒才回来），页面不能一直停在
+        // 「正在拉取直播源…」。这里先按本地清单垫一版出来，at 归零表示「还不算刷完」，
+        // 下次进页面照样会去拉远程。
+        List<Ch> local = readAssets(c);
+        if (!local.isEmpty() && !ready()) {
+            merge(Collections.singletonList(local));
+            synchronized (LOCK) {
+                at = 0L;
+            }
+        }
+
         try {
             latch.await(25, TimeUnit.SECONDS);
         } catch (InterruptedException ignore) {
         }
 
-        if (parts.isEmpty() && plat.isEmpty()) {
+        if (parts.isEmpty()) {
             lastError = "所有直播源都拉不到（检查网络或代理）";
             return;
         }
-        if (!parts.isEmpty()) merge(parts);
-        else merge(new ArrayList<List<Ch>>());
-        appendPlatform(plat);
+
+        // 官方直连源插到最前，让它当主地址；网络源全部降级为备用
+        if (!local.isEmpty()) parts.add(0, local);
+
+        List<Ch> snapshot;
+        synchronized (LOCK) {
+            snapshot = new ArrayList<Ch>(TV);
+        }
+        merge(parts);
+
+        // 结果骤减（通常是对面返了半截文件或空模板）就别覆盖缓存，保住上一版
+        int after;
+        synchronized (LOCK) {
+            after = TV.size();
+        }
+        if (!snapshot.isEmpty() && after < Math.max(40, snapshot.size() * 6 / 10)) {
+            Log.w("qingbo", "live shrink " + snapshot.size() + " -> " + after + "，保留旧缓存");
+            merge(Collections.singletonList(snapshot));
+            lastError = "直播源这轮取到的频道明显变少，先沿用上一版";
+            return;
+        }
         lastError = null;
         writeCache(c);
+    }
+
+    /** 读随包的 assets 清单（境外/港台精选 + 央视补源）。 */
+    private static List<Ch> readAssets(Context c) {
+        List<Ch> out = new ArrayList<Ch>();
+        for (String name : ASSETS) {
+            InputStream is = null;
+            try {
+                is = c.getAssets().open(name);
+                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
+                out.addAll(parse(new String(bos.toByteArray(), "UTF-8"), hasIPv6()));
+            } catch (Throwable t) {
+                Log.w("qingbo", "live asset fail " + name + " / " + t);
+            } finally {
+                try {
+                    if (is != null) is.close();
+                } catch (Throwable ignore) {
+                }
+            }
+        }
+        Log.i("qingbo", "live asset channels=" + out.size());
+        return out;
+    }
+
+    /**
+     * 验活时把能播的备用地址提到该频道的第一位，下次点开直接起播，
+     * 省掉「主地址连不上、干等 8 秒再换」那一下。
+     */
+    public static void promote(String name, String url) {
+        if (name == null || url == null || url.isEmpty()) return;
+        synchronized (LOCK) {
+            String k = normKey(name);
+            List<String> a = ALTS.get(k);
+            if (a == null || !a.contains(url) || a.get(0).equals(url)) return;
+            a.remove(url);
+            a.add(0, url);
+            for (int i = 0; i < TV.size(); i++) {
+                Ch ch = TV.get(i);
+                if (ch.key().equals(k)) {
+                    TV.set(i, new Ch(ch.name, ch.group, url, ch.logo, ch.kind, ch.roomId, ch.sub));
+                    break;
+                }
+            }
+        }
     }
 
     /**
@@ -618,7 +887,19 @@ public final class Live {
         String n = name == null ? "" : name;
         if (n.contains("CCTV") || n.contains("央视") || n.contains("CGTN") || g.contains("央视")) return "央视频道";
         if (n.contains("卫视") || g.contains("卫视")) return "卫视频道";
-        if (n.contains("凤凰") || n.contains("TVB") || n.contains("翡翠") || n.contains("澳") || n.contains("港") || n.contains("台视") || n.contains("中视") || n.contains("华视")) return "港澳台";
+        // 内置清单会直接写 group-title，先按它走，避免 RTHK、阿里郎这类名字里没有地名的台全掉进「其它」
+        if (g.contains("港澳台")) return "港澳台";
+        if (g.contains("日韩")) return "日韩";
+        if (g.contains("国际")) return "国际";
+        if (n.contains("凤凰") || n.contains("TVB") || n.contains("翡翠") || n.contains("澳") || n.contains("港")
+                || n.contains("台视") || n.contains("中视") || n.contains("华视") || n.contains("RTHK")
+                || n.contains("原民") || n.contains("台湾")) return "港澳台";
+        if (n.contains("阿里郎") || n.contains("Arirang") || n.contains("朝鲜") || n.contains("KCTV")
+                || n.contains("TBS") || n.contains("日本") || n.contains("NHK") || n.contains("Weathernews")
+                || n.contains("QVC") || n.contains("韩国") || n.contains("首尔")) return "日韩";
+        if (n.contains("CNA") || n.contains("France") || n.contains("DW") || n.contains("Reuters")
+                || n.contains("ABC News") || n.contains("NBC") || n.contains("Fox") || n.contains("Bloomberg")
+                || n.contains("Euronews") || n.contains("Al Jazeera") || n.contains("Sky News")) return "国际";
         if (n.contains("体育") || g.contains("体育") || n.contains("NBA") || n.contains("足球")) return "体育";
         if (n.contains("电影") || n.contains("影视") || n.contains("剧场") || g.contains("电影")) return "影视";
         if (n.contains("纪录") || n.contains("纪实") || n.contains("探索") || g.contains("纪录")) return "纪录";
@@ -626,6 +907,16 @@ public final class Live {
         if (g.contains("地方") || g.contains("省内") || g.contains("城市")) return "地方频道";
         if (REGION.matcher(n).find() || REGION.matcher(g).find()) return "地方频道";
         return "其它";
+    }
+
+    /** 展示名比大小：不带画质词的优先，其次名字更长的（信息更全）。 */
+    private static boolean nicer(String a, String b) {
+        if (a == null || a.isEmpty()) return false;
+        if (b == null || b.isEmpty()) return true;
+        boolean dirtyA = a.matches("(?i).*(50 ?FPS|25 ?FPS|60 ?FPS|HEVC|H265|H264|AVC|UHD|4K|8K).*");
+        boolean dirtyB = b.matches("(?i).*(50 ?FPS|25 ?FPS|60 ?FPS|HEVC|H265|H264|AVC|UHD|4K|8K).*");
+        if (dirtyA != dirtyB) return dirtyB;
+        return a.length() > b.length();
     }
 
     private static void merge(List<List<Ch>> parts) {
@@ -640,6 +931,10 @@ public final class Live {
                 if (a == null) {
                     a = new ArrayList<String>();
                     alts.put(k, a);
+                    head.put(k, ch);
+                } else if (ch.group != null && ch.group.equals(head.get(k).group)
+                        && nicer(ch.name, head.get(k).name)) {
+                    // 同一个台的几种写法里挑干净的那个当展示名（CCTV-1综合 优于 CCTV 1 50 FPS）
                     head.put(k, ch);
                 }
                 if (!ch.url.isEmpty() && !a.contains(ch.url)) a.add(ch.url);
@@ -683,13 +978,22 @@ public final class Live {
 
     // ---------------- 缓存 ----------------
 
+    private static int vcode(Context c) {
+        try {
+            return c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionCode;
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
     private static void writeCache(Context c) {
         synchronized (LOCK) {
             try {
                 File f = new File(c.getFilesDir(), CACHE);
                 OutputStream os = new FileOutputStream(f);
                 StringBuilder sb = new StringBuilder();
-                sb.append("#").append(at).append('\n');
+                // 头部带上版本号：换了内置源、发了新包，旧缓存（还是老地址）必须作废
+                sb.append("#v").append(vcode(c)).append('#').append(at).append('\n');
                 for (Ch ch : TV) {
                     sb.append(esc(ch.group)).append('\t').append(esc(ch.name)).append('\t')
                             .append(esc(ch.url)).append('\t').append(esc(ch.logo)).append('\n');
@@ -709,10 +1013,10 @@ public final class Live {
             if (!f.exists()) return;
             r = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"));
             String first = r.readLine();
-            if (first == null || !first.startsWith("#")) return;
+            if (first == null || !first.startsWith("#v" + vcode(c) + "#")) return;
             long ts = 0;
             try {
-                ts = Long.parseLong(first.substring(1));
+                ts = Long.parseLong(first.substring(first.lastIndexOf('#') + 1));
             } catch (Throwable ignore) {
             }
             List<Ch> one = new ArrayList<Ch>();
@@ -806,9 +1110,35 @@ public final class Live {
         return new Comparator<Ch>() {
             @Override
             public int compare(Ch a, Ch b) {
+                int ra = rankOf(a.name), rb = rankOf(b.name);
+                if (ra != rb) return ra < rb ? -1 : 1;
+                int na = numOf(a.name), nb = numOf(b.name);
+                if (na != nb) return na < nb ? -1 : 1;
                 return a.name.compareTo(b.name);
             }
         };
+    }
+
+    /** 央视台排最前(1)、CGTN 系列其后(2)，其余按名字(3)。 */
+    private static int rankOf(String name) {
+        String k = normKey(name);
+        if (k != null && k.matches("CCTV\\d{1,3}\\+?")) return 1;
+        if (k != null && k.startsWith("CGTN")) return 2;
+        return 3;
+    }
+
+    /** CCTV 台号，用于 CCTV-1、CCTV-2… 的自然顺序（不然字符串排序会把 CCTV-13 排在 CCTV-1 前面）。 */
+    private static int numOf(String name) {
+        String k = normKey(name);
+        if (k == null) return 999;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("CCTV(\\d{1,3})").matcher(k);
+        if (m.find()) {
+            try {
+                return Integer.parseInt(m.group(1));
+            } catch (Throwable ignore) {
+            }
+        }
+        return 999;
     }
 
     /** 有没有 Inet4 地址（用于判断 IPv4 源是否有戏）。 */

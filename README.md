@@ -2,7 +2,7 @@
 
 一个原生 Android 影视聚合客户端：**无广告、无登录、无上游品牌与站点信息**。纯 Java 手写 View，不用 AndroidX，界面按国内主流视频 App 的信息架构重做。
 
-> 本仓库只发布**源码**，不提供安装包；也不包含任何上游站点地址、节点 IP 或签名材料。
+> 仓库里只有**源码与构建脚本**；安装包只随 Release 发布。源码与安装包都不含私有站点地址、节点 IP 或签名材料。
 
 ## 功能
 
@@ -43,6 +43,17 @@
   - 宫格封面走独立图片线程池，取播地址另开线程，房间多也不会把「点开就播」拖慢
 - **起播提速**：缓冲窗口从默认「攒 2.5 秒起播」收紧到直播 0.8 秒 / 点播 2 秒；连接与读取超时按场景收紧（直播 8s/15s，点播 12s/20s），失败快速换源而不是干等
 - **拉取提速**：请求不再主动断连接——同机房握手一次后连发，首字节从 0.7~2.5 秒降到 0.1 秒级；连接池 8 条、复用 60 秒，开屏先预热一条到站点的连接，把 DNS 与 TLS 的固定开销吃掉；域名线路失败后 60 秒内直接走 IP 落点，域名连接超时 4 秒；首页/详情线程池与封面线程池分别 4 / 6
+- **电视 / 遥控器**（同一份 APK 兼顾手机与电视，不需要电视专包）
+  - 清单带 leanback 特性、桌面 banner 与 `LEANBACK_LAUNCHER` 入口；四个页面都不写死方向，手机竖屏、电视横屏
+  - 电视版面：底部导航换成左侧竖栏，整体尺寸 ×1.35、字号同步放大，内容右侧留安全边距；「发现 / 直播宫格」在横屏改 4 列
+  - 遥控器：直播 ↑/↓ 换台、←/→ 快退快进（直播时改调音量）、OK 唤控制条、长按 OK 出节目单；焦点在控制条上时方向键在按钮间移动，OK 即确认
+  - 焦点体系：`Focus` 给所有可点块补焦点资格，聚焦时画一圈青绿描边并轻微放大，焦点移出屏幕时外层滚动自动跟随，进页自动落到第一个可点项
+  - 播放页在电视/强电视模式下不再靠转屏进全屏：进页即锁横屏、画面直接铺满
+  - 手机上不想改外观也能试：「我的 → 电视模式」可强制电视界面 / 强制手机界面
+- **台标**：`assets/logos/` 内置 60 个频道台标 PNG（128px，去重后 51 万字节）+ `map.tsv` 台名映射，列表、宫格、小屏快选条、全屏台标墙四处共用；没有内置台标的台走首字块兜底，不会出现空图
+- **MP2 音频**：部分港澳台与地方台是 MPEG-1 Layer II 音轨，系统解码器不放，内置 JLayer 解码后走自建 `AudioTrack` 出声（`assets/jl/` 是其运行时资源，d8 后需手动带上）
+- **EPG**：直播页「节目单」按公开 EPG 接口取当日在播 / 接下来几档，接口不在就去掉该入口，不影响直播本身
+- **B 站点播 / 爱奇艺**：B 站走公开 web 接口取排行、推荐与播放地址；爱奇艺只做公开搜索与推荐列表，能拿到明文直链就用自家播放器播，拿不到就退到系统浏览器，不做套壳
 - 封面：上游真海报 + 本地磁盘缓存，重启保留
 - 我的：观看历史、收藏（不含站点地址等上游信息）
 
@@ -57,7 +68,7 @@ QINGBO_KS=~/keys/release.jks QINGBO_KS_PASS='你的口令' QINGBO_KEY_ALIAS=rele
 bash build.sh
 ```
 
-产物：`qingbo.apk`（`out/` 为中间文件，均不入库）。
+产物：`qingbo.apk`（`out/` 为中间文件，均不入库）。发布时把产物改名成 `huesheng-<版本>.apk` 挂到 Release，仓库树里不放 APK。
 
 可选变量：
 
@@ -94,6 +105,15 @@ bash build.sh
 2. **同省同名台最多留 2 个不同域名的地址互为备用**，卫视条目排在前面；实测下来每省基本都有省台 / 卫视两路，省级地面频道只在部分省拿到（河北农民 / 邯郸公共 / 邯郸科教，浙江教科 / 新闻 / 数码时代 / 经济，福建海峡 / 厦门，广西国际 / 南宁都市生活，黑龙江文体 / 都市，天津江津新闻 / 经济，四川科教 等）。
 
 - https://raw.githubusercontent.com/jjay436/huesheng/main/live/live_prov.m3u
+
+另有两份补充清单，同样在 App 内当内置源、也在仓库里单独留一份：
+
+- `live/live_intl.m3u` — 港澳台与海外华语台（明珠台 / 翡翠台 / 中天 / TVBS 等），MP2 音轨由内置 JLayer 解码
+- `live/live_extra.m3u` — 体育、影视、纪录、少儿等频道补充
+
+- https://raw.githubusercontent.com/jjay436/huesheng/main/live/live_intl.m3u
+- https://raw.githubusercontent.com/jjay436/huesheng/main/live/live_extra.m3u
+
 ## B 站直播
 
 `Bili.java` 只调 `api.live.bilibili.com` 上的公开 web 接口（分区表 / 分区房间列表 / 播放地址），请求头只带公开的浏览器 UA、Referer 和一枚进程内生成的随机设备标识 cookie，不含任何账号凭据、token 或签名材料。接口路径固定写在文件顶部的常量里，接口有变化时只需改那里。
@@ -110,13 +130,23 @@ src/com/jay/qingbo/   Java 源码
   Live                直播源（多镜像拉取、m3u 解析、频道归一化合并、本地缓存、备用地址）
   Bili                B 站直播（分区/房间列表/播放地址解析、本地缓存、过期重取）
   Site                站点解析（列表/详情/专题索引/搜索翻页/地址解析）
+  BiliVod             B 站点播（排行/推荐/播放地址解析）
+  Iqiyi               爱奇艺公开搜索与推荐（拿得到直链就自家播，拿不到退系统浏览器）
+  Epg                 直播节目单（当日 + 后续几档）
+  WebActivity         内嵌浏览器（仅用于没有明文直链的页面，不做套壳播放）
+  Tv                  电视/盒子判定与大屏尺寸倍数（同一 APK 兼顾手机与电视）
+  Focus               遥控器焦点（焦点框、方向键导航、滚动跟随）
+  Logos               内置台标（assets/logos 映射与解码缓存）
   Net                 极简 HTTP（节点直连 + SNI/Host 手写 + 多落点重试）
   Cfg                 编码后的寻址常量
   Cache / Covers / FrameCover / Poster / PlayCache / Prefs / Ui / SwipeBox / SplashActivity
 res/                  布局与 drawable（颜色统一走 Ui.*，不写死 hex）
-assets/seed/          首屏离线快照（抓不到站点时兜底）
-live/                 独立直播源（live_gitv.m3u 央视+卫视 / live_prov.m3u 各省，均可单独下载）
-libs/                 ExoPlayer、Guava 等第三方二进制依赖
+assets/              内置资源：seed/（首屏离线快照）、logos/（台标 PNG + map.tsv）、jl/（JLayer 运行时资源）、live_*.m3u（内置直播源）
+live/                 独立直播源，方便别的播放器直接下载：
+                      live_gitv.m3u（央视+卫视）/ live_prov.m3u（各省 + 港澳台）
+                      live_intl.m3u（港澳台与海外华语）/ live_extra.m3u（体育/影视/纪录/少儿）
+res/drawable-nodpi/tv_banner.png   电视桌面 banner
+libs/                 ExoPlayer、Guava、JLayer 等第三方二进制依赖
 ```
 
 ## 第三方组件
@@ -124,6 +154,7 @@ libs/                 ExoPlayer、Guava 等第三方二进制依赖
 - AndroidX Media3 / ExoPlayer（Apache-2.0）
 - Guava、failureaccess（Apache-2.0）
 - annotation.jar（Apache-2.0）
+- JLayer / MP3SPI（LGPL-2.1，仅用其 MPEG Layer I/II 解码，资源见 `assets/jl/`）
 
 ## 说明
 

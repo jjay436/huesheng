@@ -139,6 +139,8 @@
             android:id="@+id/controls"
             android:orientation="vertical"
             android:background="#0B0B0D"
+            android:clickable="true"
+            android:focusable="true"
             android:paddingLeft="18dp"
             android:paddingRight="18dp"
             android:paddingTop="12dp"
@@ -157,6 +159,55 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content" />
 
+            <LinearLayout
+                android:id="@+id/ch_row"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:visibility="gone"
+                android:layout_marginTop="10dp"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content">
+
+                <TextView
+                    android:id="@+id/btn_prev"
+                    android:text="‹ 上一个台"
+                    android:textColor="#EAEAEE"
+                    android:textSize="12sp"
+                    android:gravity="center"
+                    android:background="@drawable/bg_chip"
+                    android:paddingLeft="10dp"
+                    android:paddingRight="10dp"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp" />
+
+                <TextView
+                    android:id="@+id/tv_ch"
+                    android:text="换台"
+                    android:textColor="#EAEAEE"
+                    android:textSize="12sp"
+                    android:gravity="center"
+                    android:background="@drawable/bg_chip"
+                    android:paddingLeft="10dp"
+                    android:paddingRight="10dp"
+                    android:layout_marginLeft="8dp"
+                    android:layout_marginRight="8dp"
+                    android:layout_width="0dp"
+                    android:layout_weight="1"
+                    android:layout_height="32dp" />
+
+                <TextView
+                    android:id="@+id/btn_next"
+                    android:text="下一个台 ›"
+                    android:textColor="#EAEAEE"
+                    android:textSize="12sp"
+                    android:gravity="center"
+                    android:background="@drawable/bg_chip"
+                    android:paddingLeft="10dp"
+                    android:paddingRight="10dp"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp" />
+            </LinearLayout>
+
             <SeekBar
                 android:id="@+id/seek"
                 android:progressDrawable="@drawable/seek_bar"
@@ -166,7 +217,9 @@
                 android:minHeight="6dp"
                 android:paddingLeft="0dp"
                 android:paddingRight="0dp"
-                android:layout_marginTop="18dp"
+                android:paddingTop="14dp"
+                android:paddingBottom="14dp"
+                android:layout_marginTop="10dp"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content" />
 
