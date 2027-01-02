@@ -82,6 +82,9 @@ bash build.sh
 4. 真失效了就自己加源（App 内「源 +」）；
 5. 清单里混着的「更新时间 / 公告 / 加群」这类元数据行直接丢掉：有的源把它们做成一条频道挂在最前面、名字甚至是纯时间戳，不处理就会冒充电视台混进「其它」组，点开必然播不出来。
 
+`live/live_gitv.m3u` 是一份经过实测的央视 / 卫视直连清单（央视 17 台 + 卫视 31 台、单一网关，2027-01-02 实测：首分片约 4 MB / 0.6 s，`#EXT-X-PROGRAM-DATE-TIME` 与当日时间一致）。它随 App 内置一份当主地址，同时在这里单独留一份，方便别的播放器直接下载使用：
+
+- https://raw.githubusercontent.com/jjay436/huesheng/main/live/live_gitv.m3u
 ## B 站直播
 
 `Bili.java` 只调 `api.live.bilibili.com` 上的公开 web 接口（分区表 / 分区房间列表 / 播放地址），请求头只带公开的浏览器 UA、Referer 和一枚进程内生成的随机设备标识 cookie，不含任何账号凭据、token 或签名材料。接口路径固定写在文件顶部的常量里，接口有变化时只需改那里。
@@ -103,6 +106,7 @@ src/com/jay/qingbo/   Java 源码
   Cache / Covers / FrameCover / Poster / PlayCache / Prefs / Ui / SwipeBox / SplashActivity
 res/                  布局与 drawable（颜色统一走 Ui.*，不写死 hex）
 assets/seed/          首屏离线快照（抓不到站点时兜底）
+live/                 独立直播源（live_gitv.m3u，可单独下载）
 libs/                 ExoPlayer、Guava 等第三方二进制依赖
 ```
 
