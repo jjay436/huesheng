@@ -1922,21 +1922,66 @@ public class HomeActivity extends Activity {
     private void addDatedRows(LinearLayout body, List<Site.Item> items, Map<String, String> dates) {
         int gap = Ui.dp(this, 10);
         int w = (getResources().getDisplayMetrics().widthPixels - Ui.dp(this, 28) - gap) / 2;
-        for (int i = 0; i < items.size(); i += 2) {
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
-            rlp.leftMargin = Ui.dp(this, 14);
-            rlp.rightMargin = Ui.dp(this, 14);
-            rlp.bottomMargin = Ui.dp(this, 12);
-            body.addView(row, rlp);
-            for (int j = i; j < Math.min(i + 2, items.size()); j++) {
-                Site.Item it = items.get(j);
-                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(w, -2);
-                if (j == i) clp.rightMargin = gap;
-                row.addView(datedCard(it, w, dates.get(it.id)), clp);
+        int i = 0;
+        while (i < items.size()) {
+            // 同一首映日的放进一小段，日期写在段标题上（卡片里不再叠日期角标）
+            String day = safeDate(dates.get(items.get(i).id));
+            List<Site.Item> same = new ArrayList<>();
+            while (i < items.size() && safeDate(dates.get(items.get(i).id)).equals(day)) {
+                same.add(items.get(i));
+                i++;
+            }
+            if (!day.isEmpty()) body.addView(dayLabel(day, same.size()));
+            for (int k = 0; k < same.size(); k += 2) {
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+                rlp.leftMargin = Ui.dp(this, 14);
+                rlp.rightMargin = Ui.dp(this, 14);
+                rlp.bottomMargin = Ui.dp(this, 12);
+                body.addView(row, rlp);
+                for (int m = k; m < Math.min(k + 2, same.size()); m++) {
+                    Site.Item it = same.get(m);
+                    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(w, -2);
+                    if (m == k) clp.rightMargin = gap;
+                    row.addView(datedCard(it, w, dates.get(it.id)), clp);
+                }
             }
         }
+    }
+
+    private String safeDate(String d) {
+        return d != null && d.length() >= 10 ? d : "";
+    }
+
+    /** 「● 03月18日　还有 75 天　　1 部」：上映日期做成段标题，海报和片名上不再压任何日期。 */
+    private View dayLabel(String date, int count) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.HORIZONTAL);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setPadding(Ui.dp(this, 14), Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 4));
+
+        View mark = new View(this);
+        mark.setBackground(Ui.round(this, Ui.ACCENT, 3));
+        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(Ui.dp(this, 6), Ui.dp(this, 6));
+        mlp.rightMargin = Ui.dp(this, 7);
+        box.addView(mark, mlp);
+
+        String text = date.length() >= 10
+                ? (date.substring(5, 7) + "月" + date.substring(8, 10) + "日") : "日期待定";
+        box.addView(Ui.label(this, text, 14, Ui.TEXT, true));
+
+        int dn = daysFromToday(date);
+        if (dn != Integer.MIN_VALUE) {
+            String cd = dn > 0 ? ("还有 " + dn + " 天") : (dn == 0 ? "今天上映" : ("已上映 " + (-dn) + " 天"));
+            TextView cdv = Ui.label(this, cd, 11, dn > 0 ? Ui.ACCENT : Ui.DIM, dn > 0);
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-2, -2);
+            clp.leftMargin = Ui.dp(this, 8);
+            box.addView(cdv, clp);
+        }
+        box.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+        box.addView(Ui.label(this, count + " 部", 11, Ui.DIM, false));
+        return box;
     }
 
     /** 「2026-08」→「● 2026年8月　2 部」。 */
@@ -1960,45 +2005,36 @@ public class HomeActivity extends Activity {
     }
 
     /** 带首映日期角标的海报卡。 */
+    /** 海报卡：状态条压在海报下沿，片名单独一行——日期已在段标题上，卡片里不再挂角标。 */
     private View datedCard(final Site.Item it, int w, String date) {
         FrameLayout box = new FrameLayout(this);
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
+        int ph = (int) (w * 1.42f);
+        // 海报和状态条单独一层：状态条压在海报下沿，不能落到卡片底部把片名盖住
+        FrameLayout pf = new FrameLayout(this);
         ImageView iv = new ImageView(this);
         iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        c.addView(iv, new LinearLayout.LayoutParams(w, (int) (w * 1.42f)));
+        pf.addView(iv, new FrameLayout.LayoutParams(w, ph));
         Covers.load(this, iv, it.id, it.poster, it.title, it.sub);
-        box.addView(c, new FrameLayout.LayoutParams(w, -2));
-        if (date != null && date.length() >= 10) {
-            TextView d = Ui.label(this, date.substring(5).replace('-', '/'), 10, 0xFFFFFFFF, true);
-            d.setBackground(Ui.round(this, 0x99000000, 5));
-            d.setPadding(Ui.dp(this, 5), Ui.dp(this, 2), Ui.dp(this, 5), Ui.dp(this, 2));
-            FrameLayout.LayoutParams dlp = new FrameLayout.LayoutParams(-2, -2);
-            dlp.gravity = Gravity.START | Gravity.BOTTOM;
-            dlp.leftMargin = Ui.dp(this, 6);
-            dlp.bottomMargin = Ui.dp(this, 6);
-            box.addView(d, dlp);
+        if (!empty(it.sub)) {
+            TextView st = Ui.label(this, it.sub, 10, 0xFFFFFFFF, false);
+            st.setMaxLines(1);
+            st.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            st.setBackgroundColor(0x99000000);
+            st.setPadding(Ui.dp(this, 6), Ui.dp(this, 3), Ui.dp(this, 6), Ui.dp(this, 3));
+            FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(-1, -2);
+            slp.gravity = Gravity.BOTTOM;
+            pf.addView(st, slp);
         }
+        c.addView(pf, new LinearLayout.LayoutParams(w, ph));
+        box.addView(c, new FrameLayout.LayoutParams(w, -2));
         TextView t = Ui.label(this, it.title, 12, 0xFFDCDCE2, false);
         t.setMaxLines(1);
         t.setEllipsize(android.text.TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-1, -2);
         tlp.topMargin = Ui.dp(this, 5);
         c.addView(t, tlp);
-        // 片名下面补一行距今天数：待映的写「还有 N 天」，在映的写「已上映 N 天」
-        int dn = daysFromToday(date);
-        if (dn != Integer.MIN_VALUE) {
-            String cdText = dn > 0 ? ("还有 " + dn + " 天") : (dn == 0 ? "今天上映" : ("已上映 " + (-dn) + " 天"));
-            TextView cd = Ui.label(this, cdText, 10, dn > 0 ? Ui.ACCENT : Ui.DIM, dn > 0);
-            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
-            clp.topMargin = Ui.dp(this, 2);
-            c.addView(cd, clp);
-        }
-        if (!empty(it.sub)) {
-            TextView s = Ui.label(this, it.sub, 10, Ui.DIM, false);
-            s.setMaxLines(1);
-            c.addView(s);
-        }
         box.setOnClickListener(v -> open(it));
         return box;
     }

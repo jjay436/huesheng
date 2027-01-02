@@ -20,6 +20,7 @@ import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -54,6 +55,8 @@ public class PlayerActivity extends Activity {
     private ImageButton playBtn;
     private TextView tvTitle, tvTop, tvTip, tvCur, tvDur, btnSpeed;
     private LinearLayout llEps, controls, epsBar;
+    /** 小屏画面下方原来是一大片黑，改成一条「好片推荐」横排（跟官方详情页下方那排同位置）。 */
+    private LinearLayout recWrap;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private String[] eps = new String[0];
@@ -206,6 +209,11 @@ public class PlayerActivity extends Activity {
         applyVideoSize();
         sheet.post(this::applyVideoSize);
         buildEpsBar();
+        if (sheet != null) {
+            LinearLayout.LayoutParams recLp = new LinearLayout.LayoutParams(-1, 0);
+            recLp.weight = 1f;
+            sheet.addView(buildRecommend(), recLp);
+        }
         updateTitle();
         refreshLineChip();
 
@@ -300,7 +308,8 @@ public class PlayerActivity extends Activity {
             }
         });
 
-        surface.setOnTouchListener((v, ev) -> {
+        // 手势挂在画面外层：挂在 SurfaceView 上时，点画面唤不出控制条（收起来就再也调不出来）
+        videoFrame.setOnTouchListener((v, ev) -> {
             gd.onTouchEvent(ev);
             switch (ev.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
@@ -511,11 +520,12 @@ public class PlayerActivity extends Activity {
                 ((FrameLayout.LayoutParams) lp).gravity = android.view.Gravity.TOP;
             }
             lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+            // 画面按 16:9 定死，下方面板吃满剩下的高度（面板里是推荐流，
+            // 不再反过来压画面，避免画面越来越小）
             int h = (int) (vw * aspect);
-            int shown = sheet == null ? Ui.dp(this, 200) : sheet.getMeasuredHeight();
-            int avail = vh - shown - statusBarH();
-            if (avail < Ui.dp(this, 160)) avail = vh - Ui.dp(this, 200);
-            if (h > avail) h = avail;
+            int maxH = (int) (vh * 0.45f);
+            if (h > maxH) h = maxH;
+            if (h < Ui.dp(this, 160)) h = Ui.dp(this, 160);
             lp.height = h;
         }
         videoFrame.setLayoutParams(lp);
@@ -527,6 +537,8 @@ public class PlayerActivity extends Activity {
                 FrameLayout.LayoutParams slp = (FrameLayout.LayoutParams) raw;
                 slp.gravity = full ? android.view.Gravity.BOTTOM : android.view.Gravity.TOP;
                 slp.topMargin = full ? 0 : lp.height;
+                slp.height = full ? ViewGroup.LayoutParams.WRAP_CONTENT
+                        : (vh - lp.height - (root == null ? 0 : root.getPaddingTop()));
                 sheet.setLayoutParams(slp);
             }
         }
@@ -549,27 +561,142 @@ public class PlayerActivity extends Activity {
 
     private final Runnable hideTask = new Runnable() {
         @Override public void run() {
+            // 片名条、控制条、选集/线路条一起收：画面下方不再常挂「线路·秒播」，看着像片源很少
             topBar.setVisibility(View.GONE);
-            if (full) controls.setVisibility(View.GONE);
+            controls.setVisibility(View.GONE);
+            if (epsBar != null && !liveIn) epsBar.setVisibility(View.GONE);
         }
     };
 
-    /** 竖屏只收片名条（下方控制面板常显），全屏一起收；两个方向都 3.5 秒自动收起。 */
+    /** 点一下画面唤出，3.5 秒后整组收起；竖屏同样收（跟官方内嵌播放器一个行为）。 */
     private void showControls(boolean show) {
         ui.removeCallbacks(hideTask);
         topBar.setVisibility(show ? View.VISIBLE : View.GONE);
-        if (full) {
-            controls.setVisibility(show ? View.VISIBLE : View.GONE);
-        } else {
-            controls.setVisibility(View.VISIBLE);
-        }
+        controls.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (epsBar != null && !liveIn) epsBar.setVisibility(show ? View.VISIBLE : View.GONE);
         if (show) ui.postDelayed(hideTask, 3500);
+    }
+
+    /** 竖屏小屏下方原来一大片黑，改成可滚的推荐区（跟官方「好片推荐」一样的样式，多组填满）。 */
+    private static final String[][] REC_GROUPS = {
+            {"好片推荐", "/label/new.html"},
+            {"热门电影", "/channel/1.html"},
+            {"热播剧集", "/channel/2.html"},
+            {"综艺动漫", "/channel/3.html"},
+    };
+
+    private View buildRecommend() {
+        recWrap = new LinearLayout(this);
+        recWrap.setOrientation(LinearLayout.VERTICAL);
+        recWrap.setBackgroundColor(0xFF0B0B0D);
+        recWrap.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 6));
+
+        LinearLayout groups = new LinearLayout(this);
+        groups.setOrientation(LinearLayout.VERTICAL);
+        // 先把 4 个组的骨架一次性建好，数据到了只往组里塞卡片：
+        // 边测量边 addView 会让第一组被压扁（标题只剩半行）
+        java.util.List<LinearLayout> slots = new java.util.ArrayList<>();
+        java.util.List<View> boxes = new java.util.ArrayList<>();
+        for (String[] g : REC_GROUPS) {
+            LinearLayout[] slot = new LinearLayout[1];
+            View box = recGroupShell(g[0], slot);
+            slots.add(slot[0]);
+            boxes.add(box);
+            groups.addView(box);
+        }
+        ScrollView sv = new ScrollView(this);
+        sv.setVerticalScrollBarEnabled(false);
+        sv.addView(groups, new FrameLayout.LayoutParams(-1, -2));
+        recWrap.addView(sv, new LinearLayout.LayoutParams(-1, 0, 1f));
+        loadRecommend(slots, boxes);
+        return recWrap;
+    }
+
+    private void loadRecommend(final java.util.List<LinearLayout> slots, final java.util.List<View> boxes) {
+        new Thread(() -> {
+            for (int gi = 0; gi < REC_GROUPS.length; gi++) {
+                final int k = gi;
+                java.util.List<Site.Item> got = null;
+                try {
+                    java.util.List<Site.Item> r = Site.list(REC_GROUPS[k][1]);
+                    if (r != null && !r.isEmpty()) got = r;
+                } catch (Throwable ignore) {
+                }
+                final java.util.List<Site.Item> fg = new java.util.ArrayList<>();
+                if (got != null) {
+                    for (Site.Item it : got) {
+                        if (it.id != null && it.id.equals(id)) continue;
+                        fg.add(it);
+                        if (fg.size() >= 10) break;
+                    }
+                }
+                ui.post(() -> {
+                    if (fg.isEmpty()) {
+                        boxes.get(k).setVisibility(View.GONE);
+                        return;
+                    }
+                    fillRecGroup(slots.get(k), fg);
+                });
+            }
+        }, "rec").start();
+    }
+
+    /** 一组推荐的骨架：标题 + 空的横滑容器（返回整块，slot[0] 是放卡片的那一行）。 */
+    private View recGroupShell(String heading, LinearLayout[] slot) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), 0, Ui.dp(this, 4));
+
+        TextView hd = Ui.label(this, heading, 15, Ui.TEXT, true);
+        hd.setPadding(0, 0, 0, Ui.dp(this, 8));
+        box.addView(hd);
+
+        LinearLayout ll = new LinearLayout(this);
+        ll.setOrientation(LinearLayout.HORIZONTAL);
+        HorizontalScrollView hsv = new HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        hsv.addView(ll, new FrameLayout.LayoutParams(-2, -2));
+        box.addView(hsv);
+        slot[0] = ll;
+        return box;
+    }
+
+    /** 往一组里塞横滑海报卡，点开直接进详情页。 */
+    private void fillRecGroup(LinearLayout ll, java.util.List<Site.Item> items) {
+        int w = Ui.dp(this, 96);
+        int gap = Ui.dp(this, 10);
+        for (final Site.Item it : items) {
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            ImageView iv = new ImageView(this);
+            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            Covers.load(this, iv, it.id, it.poster, it.title, it.sub);
+            card.addView(iv, new LinearLayout.LayoutParams(w, (int) (w * 1.42f)));
+            TextView t = Ui.label(this, it.title, 11, 0xFFDCDCE2, false);
+            t.setMaxLines(1);
+            t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(w, -2);
+            tlp.topMargin = Ui.dp(this, 5);
+            card.addView(t, tlp);
+            card.setOnClickListener(v -> {
+                Intent i = new Intent(this, DetailActivity.class);
+                i.putExtra("id", it.id);
+                i.putExtra("title", it.title);
+                i.putExtra("sub", it.sub);
+                i.putExtra("poster", it.poster);
+                startActivity(i);
+            });
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(w, -2);
+            clp.rightMargin = gap;
+            ll.addView(card, clp);
+        }
     }
 
     private void toggleFull() {
         full = !full;
         if (full) {
             sheet.setBackgroundColor(0x00000000);
+            if (recWrap != null) recWrap.setVisibility(View.GONE);
             controls.setBackgroundColor(0xB3000000);
             controls.setPadding(Ui.dp(this, 16), Ui.dp(this, 10), Ui.dp(this, 16), Ui.dp(this, 12));
             tvTitle.setVisibility(View.GONE);
@@ -587,6 +714,7 @@ public class PlayerActivity extends Activity {
         } else {
             ui.removeCallbacks(hideTask);
             sheet.setBackgroundColor(0xFF0B0B0D);
+            if (recWrap != null) recWrap.setVisibility(View.VISIBLE);
             controls.setBackgroundColor(0xFF0B0B0D);
             controls.setPadding(Ui.dp(this, 18), Ui.dp(this, 12), Ui.dp(this, 18), Ui.dp(this, 8));
             tvTitle.setVisibility(View.VISIBLE);
